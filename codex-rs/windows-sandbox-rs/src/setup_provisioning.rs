@@ -2117,45 +2117,323 @@ fn reconcile_authorized_read_acls(
     Ok(())
 }
 
+/// Baseline ACL operations the approved-read grant path depends on.
+///
+/// Function pointers keep the production calls identical to the direct ACL
+/// helpers while letting tests drive the check and grant outcomes without a
+/// second privileged principal.
+struct BaselineAclOps {
+    inspect: unsafe fn(
+        &Path,
+        *mut c_void,
+        &[*mut c_void],
+        &[*mut c_void],
+        u32,
+    ) -> Result<crate::acl::BaselineReadRootInspection>,
+    grant: unsafe fn(
+        &Path,
+        *mut c_void,
+        &[*mut c_void],
+        &[*mut c_void],
+        u32,
+    ) -> Result<Option<crate::acl::BaselineAllowRollback>>,
+    rollback: unsafe fn(&crate::acl::BaselineAllowRollback, *mut c_void) -> Result<()>,
+}
+
+const BASELINE_READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+fn baseline_acl_ops() -> BaselineAclOps {
+    BaselineAclOps {
+        inspect: crate::acl::inspect_baseline_read_root,
+        grant: crate::acl::grant_baseline_read_ace_preserving_denies,
+        rollback: crate::acl::rollback_baseline_read_ace,
+    }
+}
+
+/// Grants the baseline read surface to the authorized principal so an
+/// approved-read command keeps the ordinary read face on the same roots the
+/// sandbox group would receive.
+///
+/// Each root is inspected from a single security descriptor. A root is skipped
+/// only when built-in principals already cover the full required scope (`self`
+/// on files; `self`, propagating `OI`, and propagating `CI` on directories)
+/// with no non-disjoint read-intersecting deny.
+///
+/// When fallback is needed, policy denies are always preserved: any existing
+/// non-disjoint deny (whether on the authorized group, a built-in principal, an
+/// authorized account's own SID, another group, or a conditional/object deny,
+/// explicit or inherited) is never overwritten with `SET_ACCESS` or outranked
+/// by inserting an explicit `GRANT_ACCESS` allow ahead of an inherited deny,
+/// and after any `GRANT_ACCESS` write the resulting DACL is re-inspected in ACE
+/// order to verify effective read access before claiming success.
 fn grant_authorized_baseline_read_roots(
     payload: &Payload,
     authorized_group_psid: *mut c_void,
-    _disjoint_deny_psids: &[*mut c_void],
+    disjoint_deny_psids: &[*mut c_void],
     log: &mut dyn Write,
 ) -> Result<()> {
-    for root in &payload.read_roots {
-        if !root.exists() {
-            log_line(
-                log,
-                &format!("read root {} missing; skipping", root.display()),
-            )?;
-            continue;
-        }
-        if let Err(err) = unsafe {
-            ensure_allow_mask_aces_with_inheritance(
-                root,
-                &[authorized_group_psid],
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-            )
-        } {
-            let message = format!(
-                "grant baseline read ACE failed on {} for authorized users: {err}",
-                root.display()
-            );
-            log_line(log, &message)?;
-            return Err(anyhow::anyhow!(message));
-        }
-        log_line(
-            log,
-            &format!(
-                "granted baseline read ACE to {} for authorized users",
-                root.display()
-            ),
-        )?;
-    }
-    Ok(())
+    let builtin_principals = BuiltinReadPrincipals::resolve()?;
+    grant_authorized_baseline_read_roots_with_disjoint(
+        payload,
+        authorized_group_psid,
+        builtin_principals.psids(),
+        disjoint_deny_psids,
+        log,
+        &baseline_acl_ops(),
+    )
 }
+
+#[cfg(test)]
+fn grant_authorized_baseline_read_roots_with(
+    payload: &Payload,
+    authorized_group_psid: *mut c_void,
+    builtin_psids: &[*mut c_void],
+    log: &mut dyn Write,
+    ops: &BaselineAclOps,
+) -> Result<()> {
+    grant_authorized_baseline_read_roots_with_disjoint(
+        payload,
+        authorized_group_psid,
+        builtin_psids,
+        &[],
+        log,
+        ops,
+    )
+}
+
+fn grant_authorized_baseline_read_roots_with_disjoint(
+    payload: &Payload,
+    authorized_group_psid: *mut c_void,
+    builtin_psids: &[*mut c_void],
+    disjoint_deny_psids: &[*mut c_void],
+    log: &mut dyn Write,
+    ops: &BaselineAclOps,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut satisfied = 0_usize;
+    let mut written = 0_usize;
+    let mut failed = 0_usize;
+
+    // Any failed root aborts the run; the failure is recorded and returned
+    // through this helper so the summary line still reflects it.
+    let mut run = || -> Result<()> {
+        for root in &payload.read_roots {
+            let root_started = std::time::Instant::now();
+            // Do not probe with `Path::exists()`, which collapses access-denied
+            // or invalid-name metadata errors into `false`. Open via `inspect`
+            // directly and skip only on a confirmed OS not-found error.
+            let inspection = match unsafe {
+                (ops.inspect)(
+                    root,
+                    authorized_group_psid,
+                    builtin_psids,
+                    disjoint_deny_psids,
+                    BASELINE_READ_MASK,
+                )
+            } {
+                Ok(inspection) => inspection,
+                Err(err) if is_confirmed_not_found(&err) => {
+                    log_line(
+                        log,
+                        &format!("baseline read root {} missing; skipping", root.display()),
+                    )?;
+                    continue;
+                }
+                Err(err) => {
+                    failed += 1;
+                    let message = format!(
+                        "baseline read root {} ACL inspection failed after {} ms: {err}",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    );
+                    log_line(log, &message)?;
+                    return Err(anyhow::anyhow!(message));
+                }
+            };
+            if inspection.authorized_has_deny {
+                // Preserve the policy deny: never overwrite it with SET_ACCESS
+                // and never outrank an inherited policy deny with an explicit
+                // allow. Because the root remains denied, fail closed instead
+                // of reporting it as satisfied.
+                failed += 1;
+                let message = format!(
+                    "baseline read root {} has an existing deny for authorized users; \
+                     preserving policy deny instead of overwriting after {} ms",
+                    root.display(),
+                    root_started.elapsed().as_millis()
+                );
+                log_line(log, &message)?;
+                return Err(anyhow::anyhow!(message));
+            }
+            if inspection.builtin_covers_required_scope
+                && !inspection.builtin_has_deny
+                && !inspection.other_has_deny
+            {
+                satisfied += 1;
+                log_line(
+                    log,
+                    &format!(
+                        "baseline read root {} already readable to built-in principals (RX allow across required inheritance scope, no built-in or authorized-group deny intersection); skipped ({} ms)",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    ),
+                )?;
+                continue;
+            }
+            if inspection.effective_access_satisfied {
+                satisfied += 1;
+                log_line(
+                    log,
+                    &format!(
+                        "baseline read ACE on {} already satisfied for authorized users; unchanged ({} ms)",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    ),
+                )?;
+                continue;
+            }
+            if inspection.builtin_has_deny || inspection.other_has_deny {
+                // Preserve any potentially applicable deny (explicit OR
+                // inherited, whether on a built-in group, an authorized
+                // account's own SID, another group, or a conditional/object
+                // deny): writing an explicit GRANT_ACCESS allow would place the
+                // new allow ahead of an inherited deny in Windows ACE order and
+                // defeat the existing read-deny policy.
+                let deny_label = if inspection.builtin_has_deny {
+                    if inspection.builtin_has_explicit_deny {
+                        "an explicit built-in deny"
+                    } else {
+                        "an inherited built-in deny"
+                    }
+                } else {
+                    "an existing potentially applicable deny"
+                };
+                failed += 1;
+                let message = format!(
+                    "baseline read root {} has {deny_label} blocking authorized users; \
+                     preserving deny after {} ms",
+                    root.display(),
+                    root_started.elapsed().as_millis()
+                );
+                log_line(log, &message)?;
+                return Err(anyhow::anyhow!(message));
+            }
+
+            let granted = unsafe {
+                (ops.grant)(
+                    root,
+                    authorized_group_psid,
+                    builtin_psids,
+                    disjoint_deny_psids,
+                    BASELINE_READ_MASK,
+                )
+            };
+            let rollback_state = match granted {
+                Ok(state) => state,
+                Err(err) => {
+                    failed += 1;
+                    let message = format!(
+                        "grant baseline read ACE failed on {} for authorized users after {} ms: {err}",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    );
+                    log_line(log, &message)?;
+                    // An incomplete approved-read surface must not pass silently.
+                    return Err(anyhow::anyhow!(message));
+                }
+            };
+            let wrote = rollback_state.is_some();
+            let rollback_if_written =
+                |state: &Option<crate::acl::BaselineAllowRollback>, reason: &str| -> String {
+                    let Some(state) = state else {
+                        return reason.to_string();
+                    };
+                    match unsafe { (ops.rollback)(state, authorized_group_psid) } {
+                        Ok(()) => {
+                            format!("{reason}; rolled back newly written baseline allow ACE")
+                        }
+                        Err(rollback_err) => {
+                            format!(
+                                "{reason}; rollback of baseline allow ACE failed: {rollback_err:#}"
+                            )
+                        }
+                    }
+                };
+            let post = match unsafe {
+                (ops.inspect)(
+                    root,
+                    authorized_group_psid,
+                    builtin_psids,
+                    disjoint_deny_psids,
+                    BASELINE_READ_MASK,
+                )
+            } {
+                Ok(post) => post,
+                Err(err) => {
+                    failed += 1;
+                    let message = rollback_if_written(
+                        &rollback_state,
+                        &format!(
+                            "baseline read root {} post-grant verification failed after {} ms: {err}",
+                            root.display(),
+                            root_started.elapsed().as_millis()
+                        ),
+                    );
+                    log_line(log, &message)?;
+                    return Err(anyhow::anyhow!(message));
+                }
+            };
+            if post.authorized_has_deny
+                || post.builtin_has_deny
+                || post.other_has_deny
+                || !post.effective_access_satisfied
+            {
+                failed += 1;
+                let message = rollback_if_written(
+                    &rollback_state,
+                    &format!(
+                        "baseline read root {} is still denied or lacks required RX scope for authorized users after fallback grant ({} ms)",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    ),
+                );
+                log_line(log, &message)?;
+                return Err(anyhow::anyhow!(message));
+            }
+            drop(rollback_state);
+            if wrote {
+                written += 1;
+                log_line(
+                    log,
+                    &format!(
+                        "granted baseline read ACE to {} for authorized users ({} ms)",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    ),
+                )?;
+            } else {
+                satisfied += 1;
+                log_line(
+                    log,
+                    &format!(
+                        "baseline read ACE on {} already satisfied for authorized users; unchanged ({} ms)",
+                        root.display(),
+                        root_started.elapsed().as_millis()
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let result = run();
+    let summary = format!(
+        "baseline read roots: satisfied={satisfied} written={written} failed={failed} total={} ms",
+        started.elapsed().as_millis()
+    );
+    log_line(log, &summary)?;
+    result
+}
+
 fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
     let refresh_only = payload.refresh_only;
     let provisioned_groups = if !refresh_only {
