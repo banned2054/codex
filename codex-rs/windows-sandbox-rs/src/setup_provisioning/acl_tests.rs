@@ -937,3 +937,804 @@ fn baseline_grant_does_not_skip_when_builtin_rx_lacks_full_inheritance() {
     }
 }
 
+/// Fast path inspects each read root from a single security descriptor fetch.
+#[test]
+fn baseline_grant_inspects_dacl_once_on_fast_path() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+    use crate::token::LocalSid;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    static INSPECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    INSPECT_CALLS.store(0, Ordering::SeqCst);
+
+    unsafe fn counting_inspect(
+        path: &std::path::Path,
+        authorized_psid: *mut std::ffi::c_void,
+        builtin_psids: &[*mut std::ffi::c_void],
+        disjoint_deny_psids: &[*mut std::ffi::c_void],
+        mask: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        INSPECT_CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            crate::acl::inspect_baseline_read_root(
+                path,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                mask,
+            )
+        }
+    }
+    unsafe fn must_not_grant(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<Option<crate::acl::BaselineAllowRollback>> {
+        panic!("fast path must not call grant");
+    }
+    unsafe fn must_not_rollback(
+        _: &crate::acl::BaselineAllowRollback,
+        _: *mut std::ffi::c_void,
+    ) -> anyhow::Result<()> {
+        panic!("fast path must not call rollback");
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("fast-root");
+    fs::create_dir(&root).expect("create read root");
+    let builtin = LocalSid::from_string("S-1-5-32-545").expect("Users SID");
+    let authorized = authorized_test_psid();
+    unsafe {
+        crate::ensure_allow_mask_aces_with_inheritance(
+            &root,
+            &[builtin.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            super::OBJECT_INHERIT_ACE | super::CONTAINER_INHERIT_ACE,
+        )
+    }
+    .expect("seed built-in RX ACE");
+
+    let ops = BaselineAclOps {
+        inspect: counting_inspect,
+        grant: must_not_grant,
+        rollback: must_not_rollback,
+    };
+    let payload = baseline_payload(temp.path(), vec![root]);
+    let mut log = Vec::new();
+    grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[builtin.as_ptr()],
+        &mut log,
+        &ops,
+    )
+    .expect("fast path should succeed");
+    assert_eq!(
+        INSPECT_CALLS.load(Ordering::SeqCst),
+        1,
+        "fast path must inspect DACL exactly once per root"
+    );
+}
+
+#[test]
+fn baseline_grant_fails_closed_when_post_write_verification_still_denied() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("still-denied-root");
+    fs::create_dir(&root).expect("create read root");
+    let authorized = authorized_test_psid();
+    let payload = baseline_payload(temp.path(), vec![root]);
+
+    unsafe fn still_unsatisfied(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        Ok(crate::acl::BaselineReadRootInspection {
+            is_dir: true,
+            builtin_covers_required_scope: false,
+            builtin_has_deny: false,
+            builtin_has_explicit_deny: false,
+            authorized_has_deny: false,
+            other_has_deny: false,
+            effective_access_satisfied: false,
+        })
+    }
+    unsafe fn noop_grant(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<Option<crate::acl::BaselineAllowRollback>> {
+        Ok(None)
+    }
+    unsafe fn noop_rollback(
+        _: &crate::acl::BaselineAllowRollback,
+        _: *mut std::ffi::c_void,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    let ops = BaselineAclOps {
+        inspect: still_unsatisfied,
+        grant: noop_grant,
+        rollback: noop_rollback,
+    };
+    let mut log = Vec::new();
+    let err = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[],
+        &mut log,
+        &ops,
+    )
+    .expect_err("unsatisfied post-write access must fail closed");
+    assert!(
+        format!("{err}").contains("still denied or lacks required RX scope"),
+        "unexpected error: {err}"
+    );
+    let text = String::from_utf8_lossy(&log);
+    assert!(
+        !text.contains("already satisfied") && text.contains("failed=1"),
+        "must not claim satisfied when post-write verification fails: {text}"
+    );
+}
+
+#[test]
+fn baseline_grant_fails_closed_when_check_errors() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("read-root");
+    fs::create_dir(&root).expect("create read root");
+    let authorized = authorized_test_psid();
+    let payload = baseline_payload(temp.path(), vec![root]);
+
+    unsafe fn failing_inspect(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        Err(anyhow::anyhow!("injected built-in check failure"))
+    }
+    unsafe fn must_not_grant(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<Option<crate::acl::BaselineAllowRollback>> {
+        panic!("a failed built-in check must not reach the grant path");
+    }
+    unsafe fn must_not_rollback(
+        _: &crate::acl::BaselineAllowRollback,
+        _: *mut std::ffi::c_void,
+    ) -> anyhow::Result<()> {
+        panic!("a failed built-in check must not call rollback");
+    }
+    let ops = BaselineAclOps {
+        inspect: failing_inspect,
+        grant: must_not_grant,
+        rollback: must_not_rollback,
+    };
+    let mut log = Vec::new();
+    let error = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[],
+        &mut log,
+        &ops,
+    )
+    .expect_err("a failed check must fail closed");
+    assert!(
+        format!("{error}").contains("injected built-in check failure"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        String::from_utf8_lossy(&log).contains("failed=1"),
+        "the summary must report the failure"
+    );
+}
+
+#[test]
+fn baseline_grant_fails_closed_when_write_errors() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("read-root");
+    fs::create_dir(&root).expect("create read root");
+    let authorized = authorized_test_psid();
+    let payload = baseline_payload(temp.path(), vec![root]);
+
+    unsafe fn needs_grant(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        Ok(crate::acl::BaselineReadRootInspection {
+            is_dir: true,
+            builtin_covers_required_scope: false,
+            builtin_has_deny: false,
+            builtin_has_explicit_deny: false,
+            authorized_has_deny: false,
+            other_has_deny: false,
+            effective_access_satisfied: false,
+        })
+    }
+    unsafe fn failing_grant(
+        _: &std::path::Path,
+        _: *mut std::ffi::c_void,
+        _: &[*mut std::ffi::c_void],
+        _: &[*mut std::ffi::c_void],
+        _: u32,
+    ) -> anyhow::Result<Option<crate::acl::BaselineAllowRollback>> {
+        Err(anyhow::anyhow!("injected grant failure"))
+    }
+    unsafe fn must_not_rollback(
+        _: &crate::acl::BaselineAllowRollback,
+        _: *mut std::ffi::c_void,
+    ) -> anyhow::Result<()> {
+        panic!("a failed grant must not call rollback");
+    }
+    let ops = BaselineAclOps {
+        inspect: needs_grant,
+        grant: failing_grant,
+        rollback: must_not_rollback,
+    };
+    let mut log = Vec::new();
+    let error = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[],
+        &mut log,
+        &ops,
+    )
+    .expect_err("a failed grant must fail closed");
+    assert!(
+        format!("{error}").contains("injected grant failure"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        String::from_utf8_lossy(&log).contains("failed=1"),
+        "the summary must report the failure"
+    );
+}
+
+/// If post-grant verification fails after a fallback ALLOW was written (for
+/// example because a concurrent DENY arrived right after writing), the newly
+/// written explicit ALLOW must be rolled back while preserving the concurrent
+/// DENY ACE.
+#[test]
+fn baseline_grant_rolls_back_newly_written_allow_when_post_check_fails() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+    use crate::token::LocalSid;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    static INSPECT_CALL: AtomicUsize = AtomicUsize::new(0);
+    INSPECT_CALL.store(0, Ordering::SeqCst);
+
+    unsafe fn inspect_with_concurrent_deny_on_post_check(
+        path: &std::path::Path,
+        authorized_psid: *mut std::ffi::c_void,
+        builtin_psids: &[*mut std::ffi::c_void],
+        disjoint_deny_psids: &[*mut std::ffi::c_void],
+        mask: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        let call = INSPECT_CALL.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            // Simulate a concurrent DENY arriving immediately after the grant
+            // write succeeded, right before the outer post-check inspects.
+            let concurrent_deny =
+                LocalSid::from_string("S-1-5-21-10-20-30-113").expect("concurrent deny SID");
+            unsafe { crate::add_deny_read_ace(path, concurrent_deny.as_ptr()) }?;
+        }
+        unsafe {
+            crate::acl::inspect_baseline_read_root(
+                path,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                mask,
+            )
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("raced-root");
+    fs::create_dir(&root).expect("create read root");
+
+    let absent_builtin = LocalSid::from_string("S-1-5-21-10-20-30-98").expect("absent SID");
+    let concurrent_deny = LocalSid::from_string("S-1-5-21-10-20-30-113").expect("concurrent deny");
+    let authorized = authorized_test_psid();
+    let payload = baseline_payload(temp.path(), vec![root.clone()]);
+    let ops = BaselineAclOps {
+        inspect: inspect_with_concurrent_deny_on_post_check,
+        grant: crate::acl::grant_baseline_read_ace_preserving_denies,
+        rollback: crate::acl::rollback_baseline_read_ace,
+    };
+
+    let mut log = Vec::new();
+    let err = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[absent_builtin.as_ptr()],
+        &mut log,
+        &ops,
+    )
+    .expect_err("post-check failure after concurrent deny must fail closed");
+
+    assert!(
+        format!("{err}").contains("rolled back newly written baseline allow ACE"),
+        "expected rollback note in error: {err}"
+    );
+    assert!(
+        !path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ false,
+        )
+        .expect("check rolled-back allow"),
+        "newly written explicit allow ACE for authorized group must be removed on post-check failure"
+    );
+    let post_rollback = unsafe {
+        crate::acl::inspect_baseline_read_root(
+            &root,
+            authorized.as_ptr(),
+            &[absent_builtin.as_ptr()],
+            &[],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        )
+    }
+    .expect("inspect after rollback");
+    assert!(
+        post_rollback.other_has_deny && !post_rollback.effective_access_satisfied,
+        "concurrent DENY ACE must remain preserved after rollback: {post_rollback:?}"
+    );
+    // Double-check the concurrent deny ACE itself is still intact.
+    let deny_mask = unsafe {
+        let (dacl, descriptor) = fetch_dacl_handle(&root).expect("fetch DACL");
+        let mask = crate::acl::dacl_effective_deny_mask_for_sid(dacl, concurrent_deny.as_ptr())
+            .expect("read concurrent deny mask");
+        LocalFree(descriptor as HLOCAL);
+        mask
+    };
+    assert_ne!(
+        deny_mask & FILE_GENERIC_READ,
+        0,
+        "rollback must preserve the concurrently added DENY ACE"
+    );
+}
+
+/// If the authorized group already had a partial explicit ALLOW before
+/// `grant_baseline_read_ace_preserving_denies` added the inheritable baseline
+/// ALLOW, an outer post-check failure must roll back ONLY the newly added
+/// baseline ALLOW while preserving both the pre-existing ALLOW and any
+/// concurrent DENY ACE.
+#[test]
+fn baseline_grant_rollback_preserves_preexisting_allow_when_post_check_fails() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+    use crate::token::LocalSid;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    static INSPECT_CALL: AtomicUsize = AtomicUsize::new(0);
+    INSPECT_CALL.store(0, Ordering::SeqCst);
+
+    unsafe fn inspect_with_concurrent_deny_on_post_check(
+        path: &std::path::Path,
+        authorized_psid: *mut std::ffi::c_void,
+        builtin_psids: &[*mut std::ffi::c_void],
+        disjoint_deny_psids: &[*mut std::ffi::c_void],
+        mask: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        let call = INSPECT_CALL.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            let concurrent_deny =
+                LocalSid::from_string("S-1-5-21-10-20-30-114").expect("concurrent deny SID");
+            unsafe { crate::add_deny_read_ace(path, concurrent_deny.as_ptr()) }?;
+        }
+        unsafe {
+            crate::acl::inspect_baseline_read_root(
+                path,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                mask,
+            )
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("preexisting-allow-root");
+    fs::create_dir(&root).expect("create read root");
+
+    let absent_builtin = LocalSid::from_string("S-1-5-21-10-20-30-98").expect("absent SID");
+    let concurrent_deny = LocalSid::from_string("S-1-5-21-10-20-30-114").expect("concurrent deny");
+    let authorized = authorized_test_psid();
+
+    // Seed a pre-existing non-inheriting explicit ALLOW that lacks the full
+    // baseline RX + OI|CI scope, so fallback grant must still run and write.
+    unsafe {
+        crate::ensure_allow_mask_aces_with_inheritance(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*inheritance*/ 0,
+        )
+    }
+    .expect("seed pre-existing explicit allow");
+
+    let payload = baseline_payload(temp.path(), vec![root.clone()]);
+    let ops = BaselineAclOps {
+        inspect: inspect_with_concurrent_deny_on_post_check,
+        grant: crate::acl::grant_baseline_read_ace_preserving_denies,
+        rollback: crate::acl::rollback_baseline_read_ace,
+    };
+
+    let mut log = Vec::new();
+    let err = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[absent_builtin.as_ptr()],
+        &mut log,
+        &ops,
+    )
+    .expect_err("post-check failure after concurrent deny must fail closed");
+
+    assert!(
+        format!("{err}").contains("rolled back newly written baseline allow ACE"),
+        "expected rollback note in error: {err}"
+    );
+    assert!(
+        path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*require_all_bits*/ true,
+        )
+        .expect("check pre-existing explicit allow"),
+        "pre-existing explicit ALLOW for authorized group must be preserved after rollback"
+    );
+    assert!(
+        !path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ true,
+        )
+        .expect("check newly added baseline allow"),
+        "newly written baseline RX ALLOW must be removed on rollback"
+    );
+    let child = root.join("child.txt");
+    fs::write(&child, b"probe").expect("write child");
+    assert!(
+        !path_mask_allows(
+            &child,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ false,
+        )
+        .expect("check child inheritance"),
+        "newly written inheritable baseline allow must not remain on children after rollback"
+    );
+    let deny_mask = unsafe {
+        let (dacl, descriptor) = fetch_dacl_handle(&root).expect("fetch DACL");
+        let mask = crate::acl::dacl_effective_deny_mask_for_sid(dacl, concurrent_deny.as_ptr())
+            .expect("read concurrent deny mask");
+        LocalFree(descriptor as HLOCAL);
+        mask
+    };
+    assert_ne!(
+        deny_mask & FILE_GENERIC_READ,
+        0,
+        "rollback must preserve the concurrently added DENY ACE"
+    );
+}
+
+/// If the path is renamed/repointed between the fallback write and the outer
+/// post-check failure, rollback must operate on the original write handle
+/// rather than reopening the repointed path and mutating a different object.
+#[test]
+fn baseline_grant_rollback_stays_bound_to_original_write_handle_on_repoint() {
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+    use crate::token::LocalSid;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    static INSPECT_CALL: AtomicUsize = AtomicUsize::new(0);
+    INSPECT_CALL.store(0, Ordering::SeqCst);
+
+    unsafe fn inspect_after_repoint(
+        path: &std::path::Path,
+        authorized_psid: *mut std::ffi::c_void,
+        builtin_psids: &[*mut std::ffi::c_void],
+        disjoint_deny_psids: &[*mut std::ffi::c_void],
+        mask: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        let call = INSPECT_CALL.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            let moved = path.with_file_name("moved-original");
+            fs::rename(path, &moved).expect("rename original root");
+            fs::create_dir(path).expect("create replacement dir at original path");
+            // Give the replacement directory an explicit allow and a deny so the
+            // outer post-check fails and triggers rollback, and verify rollback
+            // does not touch the replacement directory's explicit allow.
+            unsafe {
+                crate::ensure_allow_mask_aces_with_inheritance(
+                    path,
+                    &[authorized_psid],
+                    FILE_READ_ATTRIBUTES,
+                    /*inheritance*/ 0,
+                )
+            }?;
+            let replacement_deny =
+                LocalSid::from_string("S-1-5-21-10-20-30-115").expect("replacement deny SID");
+            unsafe { crate::add_deny_read_ace(path, replacement_deny.as_ptr()) }?;
+        }
+        unsafe {
+            crate::acl::inspect_baseline_read_root(
+                path,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                mask,
+            )
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("repointed-root");
+    let moved = temp.path().join("moved-original");
+    fs::create_dir(&root).expect("create read root");
+
+    let absent_builtin = LocalSid::from_string("S-1-5-21-10-20-30-98").expect("absent SID");
+    let authorized = authorized_test_psid();
+    unsafe {
+        crate::ensure_allow_mask_aces_with_inheritance(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*inheritance*/ 0,
+        )
+    }
+    .expect("seed pre-existing explicit allow on original object");
+
+    let payload = baseline_payload(temp.path(), vec![root.clone()]);
+    let ops = BaselineAclOps {
+        inspect: inspect_after_repoint,
+        grant: crate::acl::grant_baseline_read_ace_preserving_denies,
+        rollback: crate::acl::rollback_baseline_read_ace,
+    };
+
+    let mut log = Vec::new();
+    let err = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[absent_builtin.as_ptr()],
+        &mut log,
+        &ops,
+    )
+    .expect_err("post-check failure must trigger handle-bound rollback");
+
+    assert!(
+        format!("{err}").contains("rolled back newly written baseline allow ACE"),
+        "expected rollback note in error: {err}"
+    );
+    // Original object (now at `moved`) had its newly added RX allow rolled back
+    // while keeping its pre-existing FILE_READ_ATTRIBUTES allow.
+    assert!(
+        !path_mask_allows(
+            &moved,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ true,
+        )
+        .expect("check original object rolled back"),
+        "handle-bound rollback must remove the newly written baseline allow from the original object"
+    );
+    assert!(
+        path_mask_allows(
+            &moved,
+            &[authorized.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*require_all_bits*/ true,
+        )
+        .expect("check original pre-existing allow"),
+        "handle-bound rollback must preserve pre-existing allow on the original object"
+    );
+    // Replacement object now at `root` was never touched by rollback.
+    assert!(
+        path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*require_all_bits*/ true,
+        )
+        .expect("check replacement object untouched"),
+        "handle-bound rollback must not mutate a different object at the repointed path"
+    );
+}
+
+/// If another writer modifies explicit ALLOWs for the SAME `authorized_psid`
+/// between `grant` and `rollback` (adding a new ALLOW, merging disjoint bits
+/// into the `OI|CI` ACE, or revoking a previously existing ALLOW), delta-based
+/// rollback must remove only the baseline RX bits it added without erasing the
+/// new grant or resurrecting the revoked grant.
+#[test]
+fn baseline_grant_rollback_preserves_concurrent_same_sid_allow_and_does_not_resurrect_revoked_allow()
+{
+    use super::BaselineAclOps;
+    use super::grant_authorized_baseline_read_roots_with;
+    use crate::token::LocalSid;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
+
+    static INSPECT_CALL: AtomicUsize = AtomicUsize::new(0);
+    INSPECT_CALL.store(0, Ordering::SeqCst);
+
+    unsafe fn inspect_after_concurrent_same_sid_updates(
+        path: &std::path::Path,
+        authorized_psid: *mut std::ffi::c_void,
+        builtin_psids: &[*mut std::ffi::c_void],
+        disjoint_deny_psids: &[*mut std::ffi::c_void],
+        mask: u32,
+    ) -> anyhow::Result<crate::acl::BaselineReadRootInspection> {
+        let call = INSPECT_CALL.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            // 1. Revoke the pre-existing FILE_READ_ATTRIBUTES allow (by replacing
+            //    explicit allows for `authorized_psid` via revoke_ace then
+            //    re-granting baseline RX + concurrent FILE_WRITE_DATA, or
+            //    easier: revoke all, re-add ONLY baseline RX + concurrent
+            //    grants, leaving FILE_READ_ATTRIBUTES revoked!).
+            // Note: FILE_READ_ATTRIBUTES (0x80) is part of FILE_GENERIC_READ,
+            // so track a pre-existing FILE_WRITE_EA (0x10) ACE instead, which
+            // is disjoint from BASELINE_READ_MASK!
+            unsafe { crate::acl::revoke_ace(path, authorized_psid) }?;
+            // Re-establish the baseline RX grant + add a concurrent
+            // FILE_WRITE_DATA grant (both OI|CI and non-inheriting) + add a
+            // concurrent DENY so post-check triggers rollback.
+            unsafe {
+                crate::ensure_allow_mask_aces_with_inheritance(
+                    path,
+                    &[authorized_psid],
+                    mask | FILE_WRITE_DATA,
+                    super::OBJECT_INHERIT_ACE | super::CONTAINER_INHERIT_ACE,
+                )
+            }?;
+            let concurrent_deny =
+                LocalSid::from_string("S-1-5-21-10-20-30-119").expect("concurrent deny SID");
+            unsafe { crate::add_deny_read_ace(path, concurrent_deny.as_ptr()) }?;
+        }
+        unsafe {
+            crate::acl::inspect_baseline_read_root(
+                path,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                mask,
+            )
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("concurrent-same-sid-root");
+    fs::create_dir(&root).expect("create read root");
+
+    let absent_builtin = LocalSid::from_string("S-1-5-21-10-20-30-98").expect("absent SID");
+    let authorized = authorized_test_psid();
+
+    // Seed a pre-existing explicit FILE_WRITE_EA allow (disjoint from RX, so
+    // fallback grant still needs to run), which will be revoked between grant
+    // and rollback.
+    unsafe {
+        crate::ensure_allow_mask_aces_with_inheritance(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_WRITE_EA,
+            /*inheritance*/ 0,
+        )
+    }
+    .expect("seed pre-existing FILE_WRITE_EA allow");
+
+    let payload = baseline_payload(temp.path(), vec![root.clone()]);
+    let ops = BaselineAclOps {
+        inspect: inspect_after_concurrent_same_sid_updates,
+        grant: crate::acl::grant_baseline_read_ace_preserving_denies,
+        rollback: crate::acl::rollback_baseline_read_ace,
+    };
+
+    let mut log = Vec::new();
+    let err = grant_authorized_baseline_read_roots_with(
+        &payload,
+        authorized.as_ptr(),
+        &[absent_builtin.as_ptr()],
+        &mut log,
+        &ops,
+    )
+    .expect_err("post-check failure must trigger delta rollback");
+
+    assert!(
+        format!("{err}").contains("rolled back newly written baseline allow ACE"),
+        "expected rollback note in error: {err}"
+    );
+    // 1. Baseline RX bits must be removed.
+    assert!(
+        !path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ false,
+        )
+        .expect("check rolled-back baseline RX"),
+        "rollback must remove the baseline RX bits it added"
+    );
+    // 2. Concurrently added FILE_WRITE_DATA (merged on OI|CI) must survive!
+    assert!(
+        path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_WRITE_DATA,
+            /*require_all_bits*/ true,
+        )
+        .expect("check concurrent FILE_WRITE_DATA preserved"),
+        "rollback must preserve concurrently added FILE_WRITE_DATA allow for the same SID"
+    );
+    let child = root.join("child.txt");
+    fs::write(&child, b"probe").expect("write child");
+    assert!(
+        path_mask_allows(
+            &child,
+            &[authorized.as_ptr()],
+            FILE_WRITE_DATA,
+            /*require_all_bits*/ true,
+        )
+        .expect("check child inherited FILE_WRITE_DATA"),
+        "rollback must preserve inherited concurrent FILE_WRITE_DATA on children"
+    );
+    assert!(
+        !path_mask_allows(
+            &child,
+            &[authorized.as_ptr()],
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            /*require_all_bits*/ false,
+        )
+        .expect("check child did not inherit rolled-back RX"),
+        "child must not inherit rolled-back baseline RX bits"
+    );
+    // 3. Concurrently revoked FILE_WRITE_EA must NOT be resurrected!
+    assert!(
+        !path_mask_allows(
+            &root,
+            &[authorized.as_ptr()],
+            FILE_WRITE_EA | FILE_READ_ATTRIBUTES,
+            /*require_all_bits*/ false,
+        )
+        .expect("check revoked allow not resurrected"),
+        "rollback must not resurrect a pre-existing allow that another writer revoked"
+    );
+}
+
