@@ -54,23 +54,34 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsHandle;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::BorrowedHandle;
+use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
 use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
 use windows_sys::Win32::Security::ACL;
+use windows_sys::Win32::Security::ACE_HEADER;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
+use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
@@ -78,17 +89,28 @@ use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_SID;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_W;
 use windows_sys::Win32::Security::CONTAINER_INHERIT_ACE;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::DeleteAce;
+use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Threading::INFINITE;
 
@@ -101,7 +123,9 @@ mod sandbox_users;
 mod setup_runtime_bin;
 use read_acl_mutex::acquire_read_acl_mutex;
 use read_acl_mutex::read_acl_mutex_exists;
+use sandbox_users::ProvisionedGroups;
 use sandbox_users::commit_setup_marker;
+use sandbox_users::ensure_sandbox_groups;
 use sandbox_users::prepare_setup_marker;
 use sandbox_users::provision_sandbox_users;
 use sandbox_users::resolve_sandbox_users_group_sid;
@@ -241,6 +265,55 @@ struct ReadAclSubjects<'a> {
     rx_psids: &'a [*mut c_void],
 }
 
+/// Owns the PSIDs of the built-in principals whose allow ACEs carry the
+/// ordinary read face (`Users`, `Authenticated Users`, `Everyone`).
+///
+/// The background read-ACL helper and the approved-read baseline must agree on
+/// exactly which principals already satisfy a read root, so both resolve the
+/// same three SIDs through this owner. The PSIDs are released on drop.
+struct BuiltinReadPrincipals {
+    psids: Vec<*mut c_void>,
+}
+
+impl BuiltinReadPrincipals {
+    fn resolve() -> Result<Self> {
+        let mut psids = Vec::with_capacity(3);
+        for name in ["Users", "Authenticated Users", "Everyone"] {
+            let resolved = resolve_sid(name)
+                .map_err(|err| anyhow::anyhow!("resolve built-in principal {name} failed: {err}"))
+                .and_then(|sid| sid_bytes_to_psid(&sid));
+            match resolved {
+                Ok(psid) => psids.push(psid),
+                Err(err) => {
+                    for psid in psids {
+                        unsafe {
+                            LocalFree(psid as HLOCAL);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self { psids })
+    }
+
+    fn psids(&self) -> &[*mut c_void] {
+        &self.psids
+    }
+}
+
+impl Drop for BuiltinReadPrincipals {
+    fn drop(&mut self) {
+        for psid in self.psids.drain(..) {
+            if !psid.is_null() {
+                unsafe {
+                    LocalFree(psid as HLOCAL);
+                }
+            }
+        }
+    }
+}
+
 fn apply_read_acls(
     read_roots: &[PathBuf],
     subjects: &ReadAclSubjects<'_>,
@@ -349,6 +422,381 @@ fn read_mask_allows_or_log(
     }
 }
 
+/// Verified, handle-pinned `.sandbox-secrets` directory returned after locking
+/// and validating its permanent deny ACLs.
+///
+/// Holding this handle without `FILE_SHARE_DELETE` prevents replacing or
+/// renaming `.sandbox-secrets` between locking and publishing credentials, and
+/// lets `write_secrets` publish `sandbox_users.json` directly through the
+/// pinned handle without ever reopening the directory or file by path.
+pub(super) struct LockedSecretsDir(OwnedHandle);
+
+impl LockedSecretsDir {
+    pub(super) fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
+
+fn is_confirmed_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.raw_os_error(),
+                Some(code)
+                    if code == ERROR_FILE_NOT_FOUND as i32
+                        || code == ERROR_PATH_NOT_FOUND as i32
+            )
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedHandleKind {
+    Directory,
+    RegularSingleLinkFile,
+}
+
+fn verify_non_reparse_handle(
+    handle: HANDLE,
+    display_path: &Path,
+    expected: ExpectedHandleKind,
+) -> Result<()> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("inspect handle {}", display_path.display()));
+    }
+    anyhow::ensure!(
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+        "refusing to modify ACL on reparse point {}",
+        display_path.display()
+    );
+    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    match expected {
+        ExpectedHandleKind::Directory => {
+            anyhow::ensure!(
+                is_dir,
+                "expected directory at {}",
+                display_path.display()
+            );
+        }
+        ExpectedHandleKind::RegularSingleLinkFile => {
+            anyhow::ensure!(
+                !is_dir,
+                "refusing to modify ACL on unexpected subdirectory inside secrets directory {}",
+                display_path.display()
+            );
+            anyhow::ensure!(
+                info.nNumberOfLinks == 1,
+                "refusing to modify ACL on file with multiple hard links (links={}) {}",
+                info.nNumberOfLinks,
+                display_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates every direct child of an already-opened secrets directory handle.
+///
+/// `.sandbox-secrets` uses a flat file layout (`sandbox_users.json`,
+/// `protected_paths.json`, and short-lived atomic-write temp files). Rejecting
+/// reparse points, subdirectories, and multi-link files BEFORE any directory
+/// ACL write guarantees that Windows `SetSecurityInfo` automatic inheritance
+/// cannot propagate into uninspected nested descendants or alter an outside
+/// file through a hard link.
+fn validate_secrets_children_on_handle(
+    dir_handle: BorrowedHandle<'_>,
+    secrets_dir: &Path,
+) -> Result<()> {
+    let children = crate::no_reparse_dir::enumerate_directory_children_by_handle(dir_handle)?;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    for (child_name, child_attrs) in children {
+        let child_display = secrets_dir.join(&child_name);
+        anyhow::ensure!(
+            (child_attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "refusing to modify ACL on reparse point {}",
+            child_display.display()
+        );
+        anyhow::ensure!(
+            (child_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
+            "refusing to modify ACL on unexpected subdirectory inside secrets directory {}",
+            child_display.display()
+        );
+        let child_handle = crate::no_reparse_dir::open_child_no_reparse(
+            dir_handle,
+            &child_name,
+            FILE_READ_ATTRIBUTES,
+            share,
+        )?;
+        verify_non_reparse_handle(
+            child_handle.as_raw_handle() as HANDLE,
+            &child_display,
+            ExpectedHandleKind::RegularSingleLinkFile,
+        )?;
+    }
+    Ok(())
+}
+
+/// Opens a secrets directory handle for handle-bound ACL inspection/mutation
+/// and handle-bound child enumeration.
+///
+/// `ProvisionOnly` uses `open_directory_no_reparse_sync`, which rejects reparse
+/// points on every path component. Interactive/refresh modes open with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` and reject a reparse point on the secrets
+/// directory itself while still binding enumeration and ACL updates to one
+/// verified handle.
+fn open_secrets_dir_handle(
+    dir: &Path,
+    setup_mode: SetupMode,
+    desired_access: u32,
+    share: u32,
+    allow_create: bool,
+) -> Result<OwnedHandle> {
+    let handle = match setup_mode {
+        SetupMode::ProvisionOnly => crate::no_reparse_dir::open_directory_no_reparse_sync(
+            dir,
+            desired_access,
+            share,
+            if allow_create {
+                DirectoryOpenDisposition::OpenOrCreate
+            } else {
+                DirectoryOpenDisposition::OpenExisting
+            },
+        )?,
+        SetupMode::Full | SetupMode::InteractiveProvision | SetupMode::ReadAclsOnly => {
+            if allow_create {
+                std::fs::create_dir_all(dir)?;
+            }
+            let file = OpenOptions::new()
+                .access_mode(desired_access | SYNCHRONIZE)
+                .share_mode(share)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(dir)
+                .with_context(|| format!("open secrets directory {}", dir.display()))?;
+            OwnedHandle::from(file)
+        }
+    };
+    verify_non_reparse_handle(
+        handle.as_raw_handle() as HANDLE,
+        dir,
+        ExpectedHandleKind::Directory,
+    )?;
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rebuilt_sandbox_dacl(
+    dir: &Path,
+    handle: Option<BorrowedHandle<'_>>,
+    real_user: &str,
+    sandbox_group_sid: &[u8],
+    sandbox_group_access_mode: i32,
+    sandbox_group_mask: u32,
+    real_user_mask: u32,
+    extra_entries: &[(&[u8], i32, u32)],
+    dacl_inheritance: DaclInheritance,
+    propagate_to_children: bool,
+) -> Result<()> {
+    let system_sid = resolve_sid("SYSTEM")?;
+    let admins_sid = resolve_sid("Administrators")?;
+    let real_sid = resolve_sid(real_user)?;
+    let mut entries: Vec<(Vec<u8>, u32, i32)> = vec![
+        (
+            sandbox_group_sid.to_vec(),
+            sandbox_group_mask,
+            sandbox_group_access_mode,
+        ),
+        (
+            system_sid,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
+            GRANT_ACCESS,
+        ),
+        (
+            admins_sid,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
+            GRANT_ACCESS,
+        ),
+        (real_sid, real_user_mask, GRANT_ACCESS),
+    ];
+    for (sid_bytes, access_mode, mask) in extra_entries {
+        entries.push((sid_bytes.to_vec(), *mask, *access_mode));
+    }
+    unsafe {
+        let _acl_lock = match handle {
+            Some(directory) => Some(crate::object_acl_lock::ObjectAclLock::acquire(
+                directory.as_raw_handle() as HANDLE,
+                dir,
+            )?),
+            None => None,
+        };
+        let mut eas: Vec<EXPLICIT_ACCESS_W> = Vec::new();
+        let mut sids: Vec<*mut c_void> = Vec::new();
+        let mut inherited_sd: *mut c_void = std::ptr::null_mut();
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let result = (|| -> Result<()> {
+            for (sid_bytes, mask, access_mode) in entries.iter().map(|(s, m, a)| (s, *m, *a)) {
+                let sid_str = string_from_sid_bytes(sid_bytes).map_err(anyhow::Error::msg)?;
+                let sid_w = to_wide(OsStr::new(&sid_str));
+                let mut psid: *mut c_void = std::ptr::null_mut();
+                if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
+                    return Err(anyhow::anyhow!(
+                        "ConvertStringSidToSidW failed: {}",
+                        GetLastError()
+                    ));
+                }
+                sids.push(psid);
+                eas.push(EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: mask,
+                    grfAccessMode: access_mode,
+                    grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                    Trustee: TRUSTEE_W {
+                        pMultipleTrustee: std::ptr::null_mut(),
+                        MultipleTrusteeOperation: 0,
+                        TrusteeForm: TRUSTEE_IS_SID,
+                        TrusteeType: TRUSTEE_IS_SID,
+                        ptstrName: psid as *mut u16,
+                    },
+                });
+            }
+            // When updating via `SE_KERNEL_OBJECT` (no automatic propagation)
+            // with `DaclInheritance::Inherited`, Windows does not re-merge
+            // parent-inherited ACEs automatically. Preserve the directory's
+            // existing `INHERITED_ACE` entries as the base ACL (after stripping
+            // all old explicit entries) so `SetEntriesInAclW` places the
+            // rebuilt explicit DENYs and ALLOWs ahead of inherited entries.
+            let mut base_dacl: *mut ACL = std::ptr::null_mut();
+            if !propagate_to_children && matches!(dacl_inheritance, DaclInheritance::Inherited) {
+                let directory = handle.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "non-propagating DACL rebuild requires a verified directory handle"
+                    )
+                })?;
+                let mut existing_dacl: *mut ACL = std::ptr::null_mut();
+                let get_res = GetSecurityInfo(
+                    directory.as_raw_handle() as _,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut existing_dacl,
+                    std::ptr::null_mut(),
+                    &mut inherited_sd,
+                );
+                if get_res != 0 {
+                    return Err(anyhow::anyhow!(
+                        "GetSecurityInfo sandbox dir failed: {get_res}"
+                    ));
+                }
+                if !existing_dacl.is_null() {
+                    const INHERITED_ACE_FLAG: u8 = 0x10;
+                    let count = (*existing_dacl).AceCount;
+                    for index in (0..u32::from(count)).rev() {
+                        let mut p_ace: *mut c_void = std::ptr::null_mut();
+                        if GetAce(existing_dacl as *const ACL, index, &mut p_ace) == 0 {
+                            return Err(anyhow::anyhow!(
+                                "GetAce sandbox dir failed: {}",
+                                GetLastError()
+                            ));
+                        }
+                        let hdr = &*(p_ace as *const ACE_HEADER);
+                        if (hdr.AceFlags & INHERITED_ACE_FLAG) == 0
+                            && DeleteAce(existing_dacl, index) == 0
+                        {
+                            return Err(anyhow::anyhow!(
+                                "DeleteAce sandbox dir failed: {}",
+                                GetLastError()
+                            ));
+                        }
+                    }
+                    base_dacl = existing_dacl;
+                }
+            }
+            let set = SetEntriesInAclW(
+                eas.len() as u32,
+                eas.as_ptr(),
+                base_dacl,
+                &mut new_dacl,
+            );
+            if set != 0 {
+                return Err(anyhow::anyhow!(
+                    "SetEntriesInAclW sandbox dir failed: {set}",
+                ));
+            }
+            let security_information = match dacl_inheritance {
+                DaclInheritance::Inherited => DACL_SECURITY_INFORMATION,
+                DaclInheritance::Protected => {
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                }
+            };
+            let (res, api) = match handle {
+                Some(directory) => {
+                    // When `propagate_to_children` is false (`.sandbox-secrets`),
+                    // `SE_KERNEL_OBJECT` writes the DACL directly via
+                    // `NtSetSecurityObject` without walking existing children,
+                    // preventing automatic inheritance from reaching any
+                    // concurrently added hard link or subdirectory; new files
+                    // still inherit the `OI | CI` ACEs at creation time and
+                    // existing files are repaired individually on verified
+                    // single-link handles.
+                    let object_type = if propagate_to_children {
+                        SE_FILE_OBJECT
+                    } else {
+                        SE_KERNEL_OBJECT
+                    };
+                    (
+                        SetSecurityInfo(
+                            directory.as_raw_handle() as _,
+                            object_type,
+                            security_information,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new_dacl,
+                            std::ptr::null_mut(),
+                        ),
+                        "SetSecurityInfo",
+                    )
+                }
+                None => {
+                    anyhow::ensure!(
+                        propagate_to_children,
+                        "non-propagating DACL rebuild requires a verified directory handle"
+                    );
+                    let path_w = to_wide(dir.as_os_str());
+                    (
+                        SetNamedSecurityInfoW(
+                            path_w.as_ptr() as *mut u16,
+                            SE_FILE_OBJECT,
+                            security_information,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new_dacl,
+                            std::ptr::null_mut(),
+                        ),
+                        "SetNamedSecurityInfoW",
+                    )
+                }
+            };
+            if res != 0 {
+                return Err(anyhow::anyhow!("{api} sandbox dir failed: {res}"));
+            }
+            Ok(())
+        })();
+        if !new_dacl.is_null() {
+            LocalFree(new_dacl as HLOCAL);
+        }
+        if !inherited_sd.is_null() {
+            LocalFree(inherited_sd as HLOCAL);
+        }
+        for sid in sids {
+            if !sid.is_null() {
+                LocalFree(sid as HLOCAL);
+            }
+        }
+        result
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lock_sandbox_dir(
     dir: &Path,
@@ -375,114 +823,18 @@ fn lock_sandbox_dir(
             DirectoryOpenDisposition::OpenOrCreate,
         )?),
     };
-    let system_sid = resolve_sid("SYSTEM")?;
-    let admins_sid = resolve_sid("Administrators")?;
-    let real_sid = resolve_sid(real_user)?;
-    let entries = [
-        (
-            sandbox_group_sid.to_vec(),
-            sandbox_group_mask,
-            sandbox_group_access_mode,
-        ),
-        (
-            system_sid,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-            GRANT_ACCESS,
-        ),
-        (
-            admins_sid,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-            GRANT_ACCESS,
-        ),
-        (real_sid, real_user_mask, GRANT_ACCESS),
-    ];
-    unsafe {
-        let mut eas: Vec<EXPLICIT_ACCESS_W> = Vec::new();
-        let mut sids: Vec<*mut c_void> = Vec::new();
-        for (sid_bytes, mask, access_mode) in entries.iter().map(|(s, m, a)| (s, *m, *a)) {
-            let sid_str = string_from_sid_bytes(sid_bytes).map_err(anyhow::Error::msg)?;
-            let sid_w = to_wide(OsStr::new(&sid_str));
-            let mut psid: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
-                return Err(anyhow::anyhow!(
-                    "ConvertStringSidToSidW failed: {}",
-                    GetLastError()
-                ));
-            }
-            sids.push(psid);
-            eas.push(EXPLICIT_ACCESS_W {
-                grfAccessPermissions: mask,
-                grfAccessMode: access_mode,
-                grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: std::ptr::null_mut(),
-                    MultipleTrusteeOperation: 0,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_SID,
-                    ptstrName: psid as *mut u16,
-                },
-            });
-        }
-        let mut new_dacl: *mut ACL = std::ptr::null_mut();
-        let set = SetEntriesInAclW(
-            eas.len() as u32,
-            eas.as_ptr(),
-            std::ptr::null_mut(),
-            &mut new_dacl,
-        );
-        if set != 0 {
-            return Err(anyhow::anyhow!(
-                "SetEntriesInAclW sandbox dir failed: {set}",
-            ));
-        }
-        let security_information = match dacl_inheritance {
-            DaclInheritance::Inherited => DACL_SECURITY_INFORMATION,
-            DaclInheritance::Protected => {
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-            }
-        };
-        let (res, api) = match directory.as_ref() {
-            Some(directory) => (
-                SetSecurityInfo(
-                    directory.as_raw_handle() as _,
-                    SE_FILE_OBJECT,
-                    security_information,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    new_dacl,
-                    std::ptr::null_mut(),
-                ),
-                "SetSecurityInfo",
-            ),
-            None => {
-                let path_w = to_wide(dir.as_os_str());
-                (
-                    SetNamedSecurityInfoW(
-                        path_w.as_ptr() as *mut u16,
-                        SE_FILE_OBJECT,
-                        security_information,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        new_dacl,
-                        std::ptr::null_mut(),
-                    ),
-                    "SetNamedSecurityInfoW",
-                )
-            }
-        };
-        if res != 0 {
-            return Err(anyhow::anyhow!("{api} sandbox dir failed: {res}"));
-        }
-        if !new_dacl.is_null() {
-            LocalFree(new_dacl as HLOCAL);
-        }
-        for sid in sids {
-            if !sid.is_null() {
-                LocalFree(sid as HLOCAL);
-            }
-        }
-    }
-    Ok(())
+    apply_rebuilt_sandbox_dacl(
+        dir,
+        directory.as_ref().map(AsHandle::as_handle),
+        real_user,
+        sandbox_group_sid,
+        sandbox_group_access_mode,
+        sandbox_group_mask,
+        real_user_mask,
+        &[],
+        dacl_inheritance,
+        /*propagate_to_children*/ true,
+    )
 }
 
 pub fn main() -> Result<()> {
@@ -703,16 +1055,10 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
     let sandbox_group_psid = sid_bytes_to_psid(&sandbox_group_sid)?;
     let mut refresh_errors: Vec<String> = Vec::new();
     if !payload.read_roots.is_empty() {
-        let users_sid = resolve_sid("Users")?;
-        let users_psid = sid_bytes_to_psid(&users_sid)?;
-        let auth_sid = resolve_sid("Authenticated Users")?;
-        let auth_psid = sid_bytes_to_psid(&auth_sid)?;
-        let everyone_sid = resolve_sid("Everyone")?;
-        let everyone_psid = sid_bytes_to_psid(&everyone_sid)?;
-        let rx_psids = vec![users_psid, auth_psid, everyone_psid];
+        let builtin_principals = BuiltinReadPrincipals::resolve()?;
         let subjects = ReadAclSubjects {
             sandbox_group_psid,
-            rx_psids: &rx_psids,
+            rx_psids: builtin_principals.psids(),
         };
         apply_read_acls(
             &payload.read_roots,
@@ -723,17 +1069,6 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
             "read",
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
         )?;
-        unsafe {
-            if !users_psid.is_null() {
-                LocalFree(users_psid as HLOCAL);
-            }
-            if !auth_psid.is_null() {
-                LocalFree(auth_psid as HLOCAL);
-            }
-            if !everyone_psid.is_null() {
-                LocalFree(everyone_psid as HLOCAL);
-            }
-        }
     }
     unsafe {
         if !sandbox_group_psid.is_null() {
@@ -753,8 +1088,24 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
+fn provision_sandbox(
+    payload: &Payload,
+    log: &mut dyn Write,
+    sbx_dir: &Path,
+) -> Result<ProvisionedGroups> {
     let _setup_lock = acquire_sandbox_setup_lock(INFINITE)?;
+    let groups = ensure_sandbox_groups(log)?;
+    // Establish and verify `.sandbox-secrets` permanent protection BEFORE
+    // rotating account passwords or publishing `sandbox_users.json`, and retain
+    // the pinned directory handle across credential publish and post-publish
+    // verification so no path re-open can redirect the write.
+    let locked_secrets = lock_persistent_sandbox_dirs_with_authorized_sid(
+        payload,
+        &groups.sandbox_group_sid,
+        Some(&groups.authorized_group_sid),
+        log,
+    )?;
+
     let mut repairing_disabled_accounts = false;
     for username in [
         payload.offline_username.as_str(),
@@ -775,11 +1126,11 @@ fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> 
     };
     let provision_result = provision_sandbox_users(
         &payload.codex_home,
+        &locked_secrets,
         &payload.offline_username,
         &payload.online_username,
         new_user_flags,
         log,
-        payload.mode,
     );
     if let Err(err) = provision_result {
         if extract_setup_failure(&err).is_some() {
@@ -790,6 +1141,20 @@ fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> 
             format!("provision sandbox users failed: {err}"),
         )));
     }
+    // Re-verify `.sandbox-secrets` and the newly published `sandbox_users.json`
+    // on the same pinned handle immediately after writing credentials, before
+    // network setup runs.
+    let authorized_group = AuthorizedSecretsGroup::from_sid_bytes(&groups.authorized_group_sid)?;
+    verify_or_repair_authorized_secrets_deny_on_handle(
+        locked_secrets.as_handle(),
+        SecretsDirAccess::ReadWrite,
+        &sandbox_secrets_dir(&payload.codex_home),
+        &authorized_group,
+        log,
+        "post-credentials publish",
+        &secrets_deny_ops(),
+    )?;
+    drop(locked_secrets);
     let users = vec![
         payload.offline_username.clone(),
         payload.online_username.clone(),
@@ -850,7 +1215,7 @@ fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> 
             set_local_user_flags(username, flags & !UF_ACCOUNTDISABLE)?;
         }
     }
-    Ok(())
+    Ok(groups)
 }
 
 /// Mirrors the offline network restrictions onto the approved-read offline
@@ -933,7 +1298,552 @@ fn configure_offline_sandbox_network(
     Ok(())
 }
 
-fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<()> {
+/// Deny mask applied to the sandbox and approved-read groups on
+/// `.sandbox-secrets`. It mirrors the sandbox group's historical deny so the
+/// approved-read accounts cannot read credentials or the protected-path
+/// manifest even while they hold approved-read grants elsewhere.
+const SANDBOX_SECRETS_DENY_MASK: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+
+/// The resolved approved-read group principal for one payload.
+///
+/// Owns its Windows `LocalAlloc` PSID and frees it on drop.
+#[cfg_attr(test, derive(Debug))]
+struct AuthorizedGroupPrincipal {
+    sid_bytes: Vec<u8>,
+    sid_str: String,
+    psid: *mut c_void,
+}
+
+impl AuthorizedGroupPrincipal {
+    fn from_sid_bytes(sid: &[u8]) -> Result<Self> {
+        let sid_str = string_from_sid_bytes(sid).map_err(|err| {
+            anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSidResolveFailed,
+                format!("format authorized users group SID failed: {err}"),
+            ))
+        })?;
+        let psid = sid_bytes_to_psid(sid).map_err(|err| {
+            anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSidResolveFailed,
+                format!("convert authorized users group SID to PSID failed: {err}"),
+            ))
+        })?;
+        Ok(Self {
+            sid_bytes: sid.to_vec(),
+            sid_str,
+            psid,
+        })
+    }
+}
+
+impl Drop for AuthorizedGroupPrincipal {
+    fn drop(&mut self) {
+        if !self.psid.is_null() {
+            unsafe {
+                LocalFree(self.psid as HLOCAL);
+            }
+        }
+    }
+}
+
+/// Resolution result for the approved-read group.
+///
+/// Resolution is protocol-version-independent whenever the permanent secrets
+/// deny is enforced (including v5/v6 elevated provisioning and directory DACL
+/// rebuilds), and is shared as one strict lookup between v7 grant/deny
+/// reconciliation and secrets verification.
+#[cfg_attr(test, derive(Debug))]
+enum AuthorizedSecretsGroup {
+    /// Group exists: enforce permanent deny and (for v7) reconcile grants/denies.
+    Provisioned(AuthorizedGroupPrincipal),
+    /// Windows confirmed `ERROR_NONE_MAPPED` (the group has never been created).
+    Missing,
+}
+
+impl AuthorizedSecretsGroup {
+    fn resolve() -> Result<Self> {
+        Self::resolve_with(crate::resolve_sid_optional)
+    }
+
+    fn from_sid_bytes(sid: &[u8]) -> Result<Self> {
+        Ok(Self::Provisioned(AuthorizedGroupPrincipal::from_sid_bytes(
+            sid,
+        )?))
+    }
+
+    /// Production and test entry point.
+    ///
+    /// Only a definite "no such account" (`Ok(None)` from `ERROR_NONE_MAPPED`)
+    /// maps to `Missing`. Any other lookup failure is an error: treating it as
+    /// `Missing` would skip either temporary-grant revocation or the permanent
+    /// secrets deny.
+    fn resolve_with<F>(lookup: F) -> Result<Self>
+    where
+        F: FnOnce(&str) -> Result<Option<Vec<u8>>>,
+    {
+        match lookup(crate::branding::AUTHORIZED_USERS_GROUP) {
+            Ok(Some(sid)) => Self::from_sid_bytes(&sid),
+            Ok(None) => Ok(Self::Missing),
+            Err(err) => Err(anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSidResolveFailed,
+                format!("resolve authorized users group SID failed: {err}"),
+            ))),
+        }
+    }
+
+    fn principal(&self) -> Option<&AuthorizedGroupPrincipal> {
+        match self {
+            Self::Provisioned(principal) => Some(principal),
+            Self::Missing => None,
+        }
+    }
+}
+
+/// Handle-bound deny-ACE operations for the permanent approved-read secrets deny.
+struct SecretsDenyOps {
+    ensure_deny_on_handle: unsafe fn(HANDLE, &Path, *mut c_void, u32, bool) -> Result<bool>,
+    has_deny_on_handle: unsafe fn(HANDLE, &Path, *mut c_void, u32, bool) -> Result<bool>,
+}
+
+fn secrets_deny_ops() -> SecretsDenyOps {
+    SecretsDenyOps {
+        ensure_deny_on_handle: crate::acl::ensure_deny_mask_ace_on_handle,
+        has_deny_on_handle: crate::acl::handle_has_permanent_deny,
+    }
+}
+
+enum SecretsDirAccess<'a> {
+    ReadWrite,
+    ReadOnly(&'a anyhow::Error),
+}
+
+/// Repairs and verifies the permanent approved-read deny on an already-opened,
+/// verified `.sandbox-secrets` directory handle and every direct child opened
+/// relative to that handle without following reparse points.
+fn verify_or_repair_authorized_secrets_deny_on_handle(
+    dir_handle: BorrowedHandle<'_>,
+    dir_access: SecretsDirAccess<'_>,
+    secrets_dir: &Path,
+    authorized_group: &AuthorizedSecretsGroup,
+    log: &mut dyn Write,
+    context: &str,
+    ops: &SecretsDenyOps,
+) -> Result<()> {
+    let psid = match authorized_group {
+        AuthorizedSecretsGroup::Provisioned(principal) => principal.psid,
+        AuthorizedSecretsGroup::Missing => {
+            log_line(
+                log,
+                &format!(
+                    "{context}: authorized users group missing on {}; skipping deny check",
+                    secrets_dir.display()
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let started = std::time::Instant::now();
+    let mut written = 0_usize;
+    let mut unchanged = 0_usize;
+
+    let fail_target = |target: &Path, err: anyhow::Error, log: &mut dyn Write| -> anyhow::Error {
+        let guidance = secrets_deny_repair_guidance(&err);
+        let message = format!(
+            "{context}: authorized users deny is missing on {} and could not be repaired after {} ms: {err:#}. \
+             {guidance}",
+            target.display(),
+            started.elapsed().as_millis()
+        );
+        let _ = log_line(log, &message);
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperSandboxLockFailed,
+            message,
+        ))
+    };
+
+    // Validate every direct child (rejecting reparse points and multi-link
+    // files) BEFORE modifying `.sandbox-secrets`'s DACL so `SetSecurityInfo`
+    // automatic inheritance cannot alter an outside file's ACL through a hard
+    // link planted inside `.sandbox-secrets`.
+    if let Err(err) = validate_secrets_children_on_handle(dir_handle, secrets_dir) {
+        return Err(fail_target(secrets_dir, err, log));
+    }
+
+    let dir_applied = match dir_access {
+        SecretsDirAccess::ReadWrite => unsafe {
+            (ops.ensure_deny_on_handle)(
+                dir_handle.as_raw_handle() as HANDLE,
+                secrets_dir,
+                psid,
+                SANDBOX_SECRETS_DENY_MASK,
+                /*container*/ true,
+            )
+        },
+        SecretsDirAccess::ReadOnly(write_err) => {
+            match unsafe {
+                (ops.has_deny_on_handle)(
+                    dir_handle.as_raw_handle() as HANDLE,
+                    secrets_dir,
+                    psid,
+                    SANDBOX_SECRETS_DENY_MASK,
+                    /*container*/ true,
+                )
+            } {
+                Ok(true) => Ok(false),
+                Ok(false) => Err(anyhow::anyhow!("{write_err:#}")),
+                Err(err) => Err(err),
+            }
+        }
+    };
+    match dir_applied {
+        Ok(true) => {
+            written += 1;
+            log_line(
+                log,
+                &format!(
+                    "{context}: applied permanent deny-read ACE for authorized users on secrets dir {}",
+                    secrets_dir.display()
+                ),
+            )?;
+        }
+        Ok(false) => {
+            unchanged += 1;
+        }
+        Err(err) => return Err(fail_target(secrets_dir, err, log)),
+    }
+
+    let children =
+        crate::no_reparse_dir::enumerate_directory_children_by_handle(dir_handle).map_err(
+            |err| {
+                anyhow::Error::new(SetupFailure::new(
+                    SetupErrorCode::HelperSandboxLockFailed,
+                    format!(
+                        "{context}: could not enumerate {} to verify the authorized users deny: {err:#}",
+                        secrets_dir.display()
+                    ),
+                ))
+            },
+        )?;
+
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    for (child_name, child_attrs) in children {
+        let child_display = secrets_dir.join(&child_name);
+        if (child_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(fail_target(
+                &child_display,
+                anyhow::anyhow!(
+                    "refusing to modify ACL on reparse point {}",
+                    child_display.display()
+                ),
+                log,
+            ));
+        }
+        if (child_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(fail_target(
+                &child_display,
+                anyhow::anyhow!(
+                    "refusing to modify ACL on unexpected subdirectory inside secrets directory {}",
+                    child_display.display()
+                ),
+                log,
+            ));
+        }
+        let child_applied = match crate::no_reparse_dir::open_child_no_reparse(
+            dir_handle,
+            &child_name,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            share,
+        ) {
+            Ok(child_handle) => {
+                let raw = child_handle.as_raw_handle() as HANDLE;
+                verify_non_reparse_handle(
+                    raw,
+                    &child_display,
+                    ExpectedHandleKind::RegularSingleLinkFile,
+                )
+                .and_then(|()| unsafe {
+                    (ops.ensure_deny_on_handle)(
+                        raw,
+                        &child_display,
+                        psid,
+                        SANDBOX_SECRETS_DENY_MASK,
+                        /*container*/ false,
+                    )
+                })
+            }
+            Err(write_err) => {
+                match crate::no_reparse_dir::open_child_no_reparse(
+                    dir_handle,
+                    &child_name,
+                    FILE_READ_ATTRIBUTES | READ_CONTROL,
+                    share,
+                ) {
+                    Ok(read_handle) => {
+                        let raw = read_handle.as_raw_handle() as HANDLE;
+                        verify_non_reparse_handle(
+                            raw,
+                            &child_display,
+                            ExpectedHandleKind::RegularSingleLinkFile,
+                        )
+                        .and_then(|()| {
+                            if unsafe {
+                                (ops.has_deny_on_handle)(
+                                    raw,
+                                    &child_display,
+                                    psid,
+                                    SANDBOX_SECRETS_DENY_MASK,
+                                    /*container*/ false,
+                                )
+                            }? {
+                                Ok(false)
+                            } else {
+                                Err(write_err)
+                            }
+                        })
+                    }
+                    Err(_) => Err(write_err),
+                }
+            }
+        };
+        match child_applied {
+            Ok(true) => {
+                written += 1;
+                log_line(
+                    log,
+                    &format!(
+                        "{context}: applied permanent deny-read ACE for authorized users on child {}",
+                        child_display.display()
+                    ),
+                )?;
+            }
+            Ok(false) => {
+                unchanged += 1;
+            }
+            Err(err) => return Err(fail_target(&child_display, err, log)),
+        }
+    }
+
+    if written == 0 {
+        log_line(
+            log,
+            &format!(
+                "{context}: authorized users already denied on {} ({unchanged} targets unchanged, skipped writes) ({} ms)",
+                secrets_dir.display(),
+                started.elapsed().as_millis()
+            ),
+        )?;
+    } else {
+        log_line(
+            log,
+            &format!(
+                "{context}: permanent deny-read ACEs for authorized users on {}: written={written} unchanged={unchanged} ({} ms)",
+                secrets_dir.display(),
+                started.elapsed().as_millis()
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Repairs and verifies the permanent approved-read deny on an existing
+/// secrets directory and its deployed children, opening the directory and each
+/// child through verified no-reparse handles.
+#[cfg_attr(not(test), allow(dead_code))]
+fn verify_or_repair_authorized_secrets_deny(
+    secrets_dir: &Path,
+    authorized_group: &AuthorizedSecretsGroup,
+    setup_mode: SetupMode,
+    log: &mut dyn Write,
+    context: &str,
+    ops: &SecretsDenyOps,
+) -> Result<()> {
+    verify_or_repair_authorized_secrets_deny_with_missing_policy(
+        secrets_dir,
+        authorized_group,
+        setup_mode,
+        /*allow_missing*/ false,
+        log,
+        context,
+        ops,
+    )
+}
+
+fn verify_or_repair_authorized_secrets_deny_with_missing_policy(
+    secrets_dir: &Path,
+    authorized_group: &AuthorizedSecretsGroup,
+    setup_mode: SetupMode,
+    allow_missing: bool,
+    log: &mut dyn Write,
+    context: &str,
+    ops: &SecretsDenyOps,
+) -> Result<()> {
+    if matches!(authorized_group, AuthorizedSecretsGroup::Missing) {
+        log_line(
+            log,
+            &format!(
+                "{context}: authorized users group missing on {}; skipping deny check",
+                secrets_dir.display()
+            ),
+        )?;
+        return Ok(());
+    }
+    let write_access =
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC;
+    let read_access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let (dir_handle, write_error) = match open_secrets_dir_handle(
+        secrets_dir,
+        setup_mode,
+        write_access,
+        share,
+        /*allow_create*/ false,
+    ) {
+        Ok(handle) => (handle, None),
+        Err(write_err) => {
+            if allow_missing && is_confirmed_not_found(&write_err) {
+                log_line(
+                    log,
+                    &format!(
+                        "{context}: secrets dir {} missing; skipping authorized deny repair",
+                        secrets_dir.display()
+                    ),
+                )?;
+                return Ok(());
+            }
+            match open_secrets_dir_handle(
+                secrets_dir,
+                setup_mode,
+                read_access,
+                share,
+                /*allow_create*/ false,
+            ) {
+                Ok(handle) => (handle, Some(write_err)),
+                Err(read_err) => {
+                    if allow_missing && is_confirmed_not_found(&read_err) {
+                        log_line(
+                            log,
+                            &format!(
+                                "{context}: secrets dir {} missing; skipping authorized deny repair",
+                                secrets_dir.display()
+                            ),
+                        )?;
+                        return Ok(());
+                    }
+                    let message = format!(
+                        "{context}: could not open {} to verify the authorized users deny: {write_err:#}",
+                        secrets_dir.display()
+                    );
+                    log_line(log, &message)?;
+                    return Err(anyhow::Error::new(SetupFailure::new(
+                        SetupErrorCode::HelperSandboxLockFailed,
+                        message,
+                    )));
+                }
+            }
+        }
+    };
+    let dir_access = match write_error.as_ref() {
+        Some(err) => SecretsDirAccess::ReadOnly(err),
+        None => SecretsDirAccess::ReadWrite,
+    };
+    verify_or_repair_authorized_secrets_deny_on_handle(
+        dir_handle.as_handle(),
+        dir_access,
+        secrets_dir,
+        authorized_group,
+        log,
+        context,
+        ops,
+    )
+}
+
+/// Actionable repair guidance for one failed permanent-deny write.
+///
+/// A null DACL is a distinct case: setup refuses to replace it with a
+/// deny-only DACL, so repeating setup would fail the same way until someone
+/// repairs the directory ACL itself.
+fn secrets_deny_repair_guidance(err: &anyhow::Error) -> &'static str {
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::acl::NullDaclReplaceRefused>()
+            .is_some()
+    }) {
+        "This directory's DACL is null, so setup will not replace it with a deny-only ACL. \
+         An administrator must repair the directory's ACL first (for example by restoring a \
+         non-null DACL on the directory), then re-run Windows sandbox setup elevated."
+    } else {
+        "Re-run Windows sandbox setup elevated (or repair through the sandbox provisioning service), then retry."
+    }
+}
+
+/// Runs the refresh-time check for the permanent approved-read secrets deny
+/// using the already-resolved authorized group shared with `sync_authorized_read_acls`.
+///
+/// Every version 7 refresh-only payload reaches this before any runner entry
+/// point; provisioning and non-refresh full payloads apply the same deny during
+/// `lock_persistent_sandbox_dirs` regardless of protocol version. The directory
+/// is only verified, never created: creation belongs to the provisioning path.
+fn ensure_persistent_authorized_secrets_deny_with(
+    payload: &Payload,
+    authorized_group: &AuthorizedSecretsGroup,
+    log: &mut dyn Write,
+    context: &str,
+    ops: &SecretsDenyOps,
+) -> Result<()> {
+    if payload.version != SETUP_VERSION {
+        return Ok(());
+    }
+    let secrets_dir = sandbox_secrets_dir(&payload.codex_home);
+    // Never probe with `Path::exists()`, which collapses access-denied,
+    // invalid-name, or broken-reparse errors into `false`. Open directly and
+    // skip only on a confirmed OS not-found error.
+    verify_or_repair_authorized_secrets_deny_with_missing_policy(
+        &secrets_dir,
+        authorized_group,
+        payload.mode,
+        /*allow_missing*/ true,
+        log,
+        context,
+        ops,
+    )
+}
+
+fn lock_persistent_sandbox_dirs_with_authorized_sid(
+    payload: &Payload,
+    sandbox_group_sid: &[u8],
+    known_authorized_group_sid: Option<&[u8]>,
+    log: &mut dyn Write,
+) -> Result<LockedSecretsDir> {
+    // Rebuilding `.sandbox-secrets` must keep/apply the permanent authorized
+    // group deny across all protocol versions (v5, v6, and v7) whenever the
+    // authorized group exists. Otherwise regular elevated v5/v6 provisioning
+    // would skip or wipe the permanent deny.
+    let authorized_secrets_group = match known_authorized_group_sid {
+        Some(sid) => AuthorizedSecretsGroup::from_sid_bytes(sid)?,
+        None => AuthorizedSecretsGroup::resolve().map_err(|err| {
+            anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSidResolveFailed,
+                format!("resolve authorized users group for sandbox secrets failed: {err:#}"),
+            ))
+        })?,
+    };
+    lock_persistent_sandbox_dirs_with_group(
+        payload,
+        sandbox_group_sid,
+        &authorized_secrets_group,
+        log,
+        &secrets_deny_ops(),
+    )
+}
+
+fn lock_persistent_sandbox_dirs_with_group(
+    payload: &Payload,
+    sandbox_group_sid: &[u8],
+    authorized_secrets_group: &AuthorizedSecretsGroup,
+    log: &mut dyn Write,
+    ops: &SecretsDenyOps,
+) -> Result<LockedSecretsDir> {
     lock_sandbox_dir(
         &sandbox_dir(&payload.codex_home),
         &payload.real_user,
@@ -953,22 +1863,112 @@ fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> 
             ),
         ))
     })?;
-    lock_sandbox_dir(
-        &sandbox_secrets_dir(&payload.codex_home),
-        &payload.real_user,
-        sandbox_group_sid,
-        DENY_ACCESS,
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-        DaclInheritance::Inherited,
+    let secrets_dir = sandbox_secrets_dir(&payload.codex_home);
+    // Omit `FILE_SHARE_DELETE` so `.sandbox-secrets` cannot be renamed or
+    // swapped while its handle is pinned through DACL lock, credential publish,
+    // and post-publish verification.
+    let secrets_handle = open_secrets_dir_handle(
+        &secrets_dir,
         payload.mode,
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        /*allow_create*/ true,
     )
     .map_err(|err| {
         anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperSandboxLockFailed,
             format!(
-                "lock sandbox secrets dir {} failed: {err}",
-                sandbox_secrets_dir(&payload.codex_home).display()
+                "lock sandbox secrets dir {} failed: {err:#}",
+                secrets_dir.display()
+            ),
+        ))
+    })?;
+    // Reject reparse points and multi-link files BEFORE rebuilding the
+    // directory DACL so Windows automatic inheritance cannot alter an outside
+    // file's ACL through a hard link planted inside `.sandbox-secrets`.
+    validate_secrets_children_on_handle(secrets_handle.as_handle(), &secrets_dir).map_err(
+        |err| {
+            anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSandboxLockFailed,
+                format!(
+                    "lock sandbox secrets dir {} failed child validation: {err:#}",
+                    secrets_dir.display()
+                ),
+            ))
+        },
+    )?;
+    let mut extra_entries: Vec<(&[u8], i32, u32)> = Vec::new();
+    if let Some(principal) = authorized_secrets_group.principal() {
+        extra_entries.push((
+            principal.sid_bytes.as_slice(),
+            DENY_ACCESS,
+            SANDBOX_SECRETS_DENY_MASK,
+        ));
+    }
+    // Rebuild `.sandbox-secrets`'s DACL WITHOUT automatic propagation to
+    // existing children (`SE_KERNEL_OBJECT`), so even a child created
+    // concurrently after `validate_secrets_children_on_handle` cannot be
+    // mutated by automatic inheritance. Existing flat files are repaired
+    // individually below through verified single-link handles.
+    apply_rebuilt_sandbox_dacl(
+        &secrets_dir,
+        Some(secrets_handle.as_handle()),
+        &payload.real_user,
+        sandbox_group_sid,
+        DENY_ACCESS,
+        SANDBOX_SECRETS_DENY_MASK,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+        &extra_entries,
+        DaclInheritance::Inherited,
+        /*propagate_to_children*/ false,
+    )
+    .map_err(|err| {
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperSandboxLockFailed,
+            format!(
+                "lock sandbox secrets dir {} failed: {err:#}",
+                secrets_dir.display()
+            ),
+        ))
+    })?;
+    // Because directory-wide propagation is disabled on `.sandbox-secrets`,
+    // repair and verify every existing direct child individually through
+    // verified single-link handles for BOTH the sandbox group and the
+    // authorized users group.
+    let sandbox_group_target = AuthorizedSecretsGroup::from_sid_bytes(sandbox_group_sid)?;
+    verify_or_repair_authorized_secrets_deny_on_handle(
+        secrets_handle.as_handle(),
+        SecretsDirAccess::ReadWrite,
+        &secrets_dir,
+        &sandbox_group_target,
+        log,
+        "setup provisioning (sandbox group)",
+        ops,
+    )
+    .map_err(|err| {
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperSandboxLockFailed,
+            format!(
+                "lock sandbox secrets dir {} for sandbox users failed: {err:#}",
+                secrets_dir.display()
+            ),
+        ))
+    })?;
+    verify_or_repair_authorized_secrets_deny_on_handle(
+        secrets_handle.as_handle(),
+        SecretsDirAccess::ReadWrite,
+        &secrets_dir,
+        authorized_secrets_group,
+        log,
+        "setup provisioning",
+        ops,
+    )
+    .map_err(|err| {
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperSandboxLockFailed,
+            format!(
+                "lock sandbox secrets dir {} for authorized users failed: {err:#}",
+                secrets_dir.display()
             ),
         ))
     })?;
@@ -976,7 +1976,7 @@ fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> 
     if legacy_users.exists() {
         let _ = std::fs::remove_file(&legacy_users);
     }
-    Ok(())
+    Ok(LockedSecretsDir(secrets_handle))
 }
 
 fn lock_sandbox_bin_dir(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<()> {
@@ -1006,96 +2006,59 @@ fn lock_sandbox_bin_dir(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<(
 }
 
 fn run_provision_only(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
-    provision_sandbox(payload, log, sbx_dir)?;
-
-    let sandbox_group_sid = resolve_sandbox_users_group_sid().map_err(|err| {
-        anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperSidResolveFailed,
-            format!("resolve sandbox users group SID failed: {err}"),
-        ))
-    })?;
-
-    lock_sandbox_bin_dir(payload, &sandbox_group_sid)?;
-    lock_persistent_sandbox_dirs(payload, &sandbox_group_sid)?;
+    let groups = provision_sandbox(payload, log, sbx_dir)?;
+    lock_sandbox_bin_dir(payload, &groups.sandbox_group_sid)?;
     log_note("setup provisioning binary completed", Some(sbx_dir));
     Ok(())
 }
 
-/// The resolved approved-read group principal for one payload.
-///
-/// `psid` is owned by the receiver and must be freed with `LocalFree`.
-struct AuthorizedGroupPrincipal {
-    sid_str: String,
-    psid: *mut c_void,
-}
-
-/// Applies the approved-read ACL surface for one payload and returns the
-/// resolved authorized group principal.
+/// Applies the approved-read ACL surface for one payload using the caller's
+/// already-resolved authorized group principal.
 ///
 /// Every version 7 payload reconciles the authorized principal in addition to
 /// the sandbox group: its deny set is the full deny list minus the approved
 /// reads, and its grant bookkeeping revokes approved-read RX ACEs that the
 /// payload no longer authorizes. A payload without approved reads therefore
 /// restores the authorized principal completely (full deny again, grants
-/// revoked). Legacy version 5/6 payloads keep the single-principal behavior
-/// and return `None`, as does a version 7 payload when the group has not been
-/// provisioned yet. On failure no principal is returned and the resolved PSID
-/// is released before the error propagates.
-fn sync_authorized_read_acls(
+/// revoked). Legacy version 5/6 payloads keep the single-principal behavior.
+///
+/// Only a confirmed `AuthorizedSecretsGroup::Missing` (`ERROR_NONE_MAPPED`)
+/// skips an empty-list restore; lookup failures are rejected upfront by the
+/// shared strict resolution before reaching this function.
+fn sync_authorized_read_acls_with(
     payload: &Payload,
+    authorized_group: &AuthorizedSecretsGroup,
+    disjoint_deny_psids: &[*mut c_void],
     log: &mut dyn Write,
-) -> Result<Option<AuthorizedGroupPrincipal>> {
+) -> Result<()> {
     if payload.version != SETUP_VERSION {
-        return Ok(None);
+        return Ok(());
     }
     let authorized_execution = !payload.authorized_read_paths.is_empty();
-    let authorized_group_sid = match resolve_sid(crate::branding::AUTHORIZED_USERS_GROUP) {
-        Ok(sid) => sid,
-        Err(err) => {
+    let principal = match authorized_group {
+        AuthorizedSecretsGroup::Provisioned(principal) => principal,
+        AuthorizedSecretsGroup::Missing => {
             if !authorized_execution {
                 log_line(
                     log,
                     "authorized users group missing; skipping authorized deny sync",
                 )?;
-                return Ok(None);
+                return Ok(());
             }
             return Err(anyhow::Error::new(SetupFailure::new(
                 SetupErrorCode::HelperSidResolveFailed,
-                format!("resolve authorized users group SID failed: {err}"),
+                format!(
+                    "resolve authorized users group SID failed: {} does not exist",
+                    crate::branding::AUTHORIZED_USERS_GROUP
+                ),
             )));
         }
     };
-    let authorized_group_sid_str =
-        string_from_sid_bytes(&authorized_group_sid).map_err(anyhow::Error::msg)?;
-    let authorized_group_psid = sid_bytes_to_psid(&authorized_group_sid).map_err(|err| {
-        anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperSidResolveFailed,
-            format!("convert authorized users group SID to PSID failed: {err}"),
-        ))
-    })?;
-    let release_psid = |psid: *mut c_void| unsafe {
-        if !psid.is_null() {
-            LocalFree(psid as HLOCAL);
-        }
-    };
-    let reconcile =
-        reconcile_authorized_read_acls(payload, &authorized_group_sid_str, authorized_group_psid)
-            .and_then(|()| {
-                if authorized_execution {
-                    grant_authorized_baseline_read_roots(payload, authorized_group_psid, log)?;
-                }
-                Ok(())
-            });
-    match reconcile {
-        Ok(()) => Ok(Some(AuthorizedGroupPrincipal {
-            sid_str: authorized_group_sid_str,
-            psid: authorized_group_psid,
-        })),
-        Err(err) => {
-            release_psid(authorized_group_psid);
-            Err(err)
-        }
+    reconcile_authorized_read_acls(payload, &principal.sid_str, principal.psid)?;
+    if authorized_execution {
+        grant_authorized_baseline_read_roots(payload, principal.psid, disjoint_deny_psids, log)?;
     }
+    Ok(())
 }
 
 fn reconcile_authorized_read_acls(
@@ -1116,9 +2079,12 @@ fn reconcile_authorized_read_acls(
     }
     .context("revoke previous approved-read grants")?;
 
-    let desired_deny = crate::authorized_paths::authorized_deny_read_paths(
-        &payload.deny_read_paths,
-        &payload.authorized_read_paths,
+    let desired_deny = crate::authorized_paths::without_sandbox_secrets_paths(
+        &payload.codex_home,
+        &crate::authorized_paths::authorized_deny_read_paths(
+            &payload.deny_read_paths,
+            &payload.authorized_read_paths,
+        ),
     );
     unsafe {
         sync_persistent_deny_read_acls(
@@ -1131,11 +2097,18 @@ fn reconcile_authorized_read_acls(
     .context("apply authorized-principal deny-read ACLs")?;
 
     if !payload.authorized_read_paths.is_empty() {
+        // `.sandbox-secrets` carries a permanent deny for this principal and
+        // must never enter the grant bookkeeping; an empty-set reconcile must
+        // not try to revoke an ACE this code does not own.
+        let approved = crate::authorized_paths::without_sandbox_secrets_paths(
+            &payload.codex_home,
+            &payload.authorized_read_paths,
+        );
         unsafe {
             sync_persistent_authorized_read_grants(
                 &payload.codex_home,
                 principal_sid,
-                &payload.authorized_read_paths,
+                &approved,
                 principal_psid,
             )
         }
@@ -1144,12 +2117,10 @@ fn reconcile_authorized_read_acls(
     Ok(())
 }
 
-/// Grants the baseline read surface to the authorized principal so an
-/// approved-read command keeps the ordinary read face on the same roots the
-/// sandbox group would receive.
 fn grant_authorized_baseline_read_roots(
     payload: &Payload,
     authorized_group_psid: *mut c_void,
+    _disjoint_deny_psids: &[*mut c_void],
     log: &mut dyn Write,
 ) -> Result<()> {
     for root in &payload.read_roots {
@@ -1173,7 +2144,6 @@ fn grant_authorized_baseline_read_roots(
                 root.display()
             );
             log_line(log, &message)?;
-            // An incomplete approved-read surface must not pass silently.
             return Err(anyhow::anyhow!(message));
         }
         log_line(
@@ -1186,19 +2156,23 @@ fn grant_authorized_baseline_read_roots(
     }
     Ok(())
 }
-
 fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
     let refresh_only = payload.refresh_only;
-    if !refresh_only {
-        provision_sandbox(payload, log, sbx_dir)?;
-    }
+    let provisioned_groups = if !refresh_only {
+        Some(provision_sandbox(payload, log, sbx_dir)?)
+    } else {
+        None
+    };
 
-    let sandbox_group_sid = resolve_sandbox_users_group_sid().map_err(|err| {
-        anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperSidResolveFailed,
-            format!("resolve sandbox users group SID failed: {err}"),
-        ))
-    })?;
+    let sandbox_group_sid = match &provisioned_groups {
+        Some(groups) => groups.sandbox_group_sid.clone(),
+        None => resolve_sandbox_users_group_sid().map_err(|err| {
+            anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperSidResolveFailed,
+                format!("resolve sandbox users group SID failed: {err}"),
+            ))
+        })?,
+    };
     let sandbox_group_psid = sid_bytes_to_psid(&sandbox_group_sid).map_err(|err| {
         anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperSidResolveFailed,
@@ -1213,11 +2187,19 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
     // Deny-read ACEs must be present before the sandboxed command starts. Apply
     // them synchronously here instead of delegating them to the background
     // helper used for read grants.
+    //
+    // `.sandbox-secrets` never enters deny-read bookkeeping for either
+    // principal: its deny is permanent and owned by the directory lock, so a
+    // later profile change must not try to revoke it through the state file.
+    let tracked_deny_read_paths = crate::authorized_paths::without_sandbox_secrets_paths(
+        &payload.codex_home,
+        &payload.deny_read_paths,
+    );
     let applied_deny_read_paths = unsafe {
         sync_persistent_deny_read_acls(
             &payload.codex_home,
             &sandbox_group_sid_str,
-            &payload.deny_read_paths,
+            &tracked_deny_read_paths,
             sandbox_group_psid,
         )
     }
@@ -1229,16 +2211,43 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
         )?;
     }
 
-    let authorized_principal = sync_authorized_read_acls(payload, log)?;
+    // Resolve the authorized group ONCE with strict `ERROR_NONE_MAPPED`
+    // distinction and share it across both grant/deny reconciliation and the
+    // permanent secrets verification so a transient lookup error cannot skip
+    // revoking temporary approved-read grants while still letting refresh succeed.
+    let authorized_group = if payload.version == SETUP_VERSION {
+        match &provisioned_groups {
+            Some(groups) => AuthorizedSecretsGroup::from_sid_bytes(&groups.authorized_group_sid)?,
+            None => AuthorizedSecretsGroup::resolve()?,
+        }
+    } else {
+        AuthorizedSecretsGroup::Missing
+    };
+    sync_authorized_read_acls_with(payload, &authorized_group, &[sandbox_group_psid], log)?;
+    // Repair the permanent authorized-group deny on the secrets directory
+    // before any runner can start. Both refresh-only and non-refresh full
+    // payloads run this after grant reconciliation above: revoking a historical
+    // grant removes every ACE for the trustee on that path, so the permanent
+    // deny must be (re)verified/repaired afterwards.
+    if refresh_only {
+        ensure_persistent_authorized_secrets_deny_with(
+            payload,
+            &authorized_group,
+            log,
+            "setup refresh/verify",
+            &secrets_deny_ops(),
+        )?;
+    }
     // Write ACEs and the runtime read face follow the payload: an approved-read
     // execution runs under the authorized account, so both principals need the
     // same baseline surface. Ordinary payloads leave the authorized group
     // untouched apart from the deny/grant reconciliation above.
+    let authorized_principal = authorized_group.principal();
     let authorized_execution = payload.version == SETUP_VERSION
         && !payload.authorized_read_paths.is_empty()
         && authorized_principal.is_some();
     let authorized_write_principal = if authorized_execution {
-        authorized_principal.as_ref()
+        authorized_principal
     } else {
         None
     };
@@ -1503,19 +2512,19 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
         )?;
     }
     if !refresh_only {
-        lock_persistent_sandbox_dirs(payload, &sandbox_group_sid)?;
+        let _ = lock_persistent_sandbox_dirs_with_authorized_sid(
+            payload,
+            &sandbox_group_sid,
+            provisioned_groups
+                .as_ref()
+                .map(|groups| groups.authorized_group_sid.as_slice()),
+            log,
+        )?;
     }
 
     unsafe {
         if !sandbox_group_psid.is_null() {
             LocalFree(sandbox_group_psid as HLOCAL);
-        }
-    }
-    if let Some(principal) = authorized_principal {
-        unsafe {
-            if !principal.psid.is_null() {
-                LocalFree(principal.psid as HLOCAL);
-            }
         }
     }
     if refresh_only && !refresh_errors.is_empty() {
@@ -1918,16 +2927,16 @@ fn validate_network_mode(payload: &Payload) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    if let Some(content) = content {
-        if !content.is_empty() {
-            let marker: crate::setup::SetupMarker = serde_json::from_slice(&content)?;
-            anyhow::ensure!(
-                marker.allow_tcp_loopback == payload.allow_tcp_loopback
-                    && marker.offline_username == payload.offline_username
-                    && marker.online_username == payload.online_username,
-                "sandbox home belongs to another network mode or account pair"
-            );
-        }
+    if let Some(content) = content
+        && !content.is_empty()
+    {
+        let marker: crate::setup::SetupMarker = serde_json::from_slice(&content)?;
+        anyhow::ensure!(
+            marker.allow_tcp_loopback == payload.allow_tcp_loopback
+                && marker.offline_username == payload.offline_username
+                && marker.online_username == payload.online_username,
+            "sandbox home belongs to another network mode or account pair"
+        );
     }
     let users_path = sandbox_secrets_dir(&payload.codex_home).join("sandbox_users.json");
     match std::fs::read(users_path) {

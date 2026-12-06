@@ -49,8 +49,8 @@ use crate::sandbox_dir;
 use crate::sandbox_secrets_dir;
 use crate::string_from_sid_bytes;
 use crate::to_wide;
-use crate::write_file_atomically;
 
+use super::LockedSecretsDir;
 use super::SetupMode;
 
 #[cfg(test)]
@@ -63,33 +63,51 @@ pub fn resolve_sandbox_users_group_sid() -> Result<Vec<u8>> {
     resolve_sid(SANDBOX_USERS_GROUP)
 }
 
+pub(super) struct ProvisionedGroups {
+    pub(super) sandbox_group_sid: Vec<u8>,
+    pub(super) authorized_group_sid: Vec<u8>,
+}
+
+pub(super) fn ensure_sandbox_groups(log: &mut dyn Write) -> Result<ProvisionedGroups> {
+    let sandbox_group_sid = match ensure_sandbox_users_group() {
+        Ok(sid) => sid,
+        Err(err) => {
+            let message = format!("failed to create local group {SANDBOX_USERS_GROUP}: {err}");
+            super::log_line(log, &message)?;
+            return Err(anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperUsersGroupCreateFailed,
+                message,
+            )));
+        }
+    };
+    let authorized_group_sid = match crate::ensure_sandbox_authorized_users_group() {
+        Ok(sid) => sid,
+        Err(err) => {
+            let message = format!(
+                "failed to create local group {}: {err}",
+                crate::branding::AUTHORIZED_USERS_GROUP
+            );
+            super::log_line(log, &message)?;
+            return Err(anyhow::Error::new(SetupFailure::new(
+                SetupErrorCode::HelperUsersGroupCreateFailed,
+                message,
+            )));
+        }
+    };
+    Ok(ProvisionedGroups {
+        sandbox_group_sid,
+        authorized_group_sid,
+    })
+}
+
 pub(super) fn provision_sandbox_users(
     codex_home: &Path,
+    locked_secrets: &LockedSecretsDir,
     offline_username: &str,
     online_username: &str,
     new_user_flags: u32,
     log: &mut dyn Write,
-    mode: SetupMode,
 ) -> Result<()> {
-    if let Err(err) = ensure_sandbox_users_group() {
-        let message = format!("failed to create local group {SANDBOX_USERS_GROUP}: {err}");
-        super::log_line(log, &message)?;
-        return Err(anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperUsersGroupCreateFailed,
-            message,
-        )));
-    }
-    if let Err(err) = crate::ensure_sandbox_authorized_users_group() {
-        let message = format!(
-            "failed to create local group {}: {err}",
-            crate::branding::AUTHORIZED_USERS_GROUP
-        );
-        super::log_line(log, &message)?;
-        return Err(anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperUsersGroupCreateFailed,
-            message,
-        )));
-    }
     super::log_line(
         log,
         &format!("ensuring sandbox users offline={offline_username} online={online_username}"),
@@ -114,13 +132,13 @@ pub(super) fn provision_sandbox_users(
     )?;
     write_secrets(
         codex_home,
+        locked_secrets,
         offline_username,
         &offline_password,
         online_username,
         &online_password,
         &authorized_offline_password,
         &authorized_online_password,
-        mode,
     )?;
     Ok(())
 }
@@ -361,26 +379,17 @@ struct SetupMarker {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_secrets(
+pub(super) fn write_secrets(
     codex_home: &Path,
+    locked_secrets: &LockedSecretsDir,
     offline_user: &str,
     offline_pwd: &str,
     online_user: &str,
     online_pwd: &str,
     authorized_offline_pwd: &str,
     authorized_online_pwd: &str,
-    mode: SetupMode,
 ) -> Result<()> {
     let secrets_dir = sandbox_secrets_dir(codex_home);
-    std::fs::create_dir_all(&secrets_dir).map_err(|err| {
-        anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperUsersFileWriteFailed,
-            format!(
-                "failed to create secrets dir {}: {err}",
-                secrets_dir.display()
-            ),
-        ))
-    })?;
     let offline_blob = dpapi_protect(offline_pwd.as_bytes()).map_err(|err| {
         anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperDpapiProtectFailed,
@@ -435,13 +444,16 @@ fn write_secrets(
             format!("serialize sandbox users failed: {err}"),
         ))
     })?;
-    let write_result = match mode {
-        SetupMode::ProvisionOnly => write_file_atomically(&users_path, &users_json),
-        SetupMode::Full | SetupMode::InteractiveProvision | SetupMode::ReadAclsOnly => {
-            std::fs::write(&users_path, users_json).map_err(anyhow::Error::from)
-        }
-    };
-    write_result.map_err(|err| {
+    // Publish credentials directly through the already-locked, pinned
+    // `.sandbox-secrets` directory handle in every setup mode so the directory
+    // or target file can never be swapped between ACL verification and write.
+    crate::file_write::write_file_atomically_in_directory(
+        locked_secrets.as_handle(),
+        OsStr::new("sandbox_users.json"),
+        &users_json,
+        &users_path,
+    )
+    .map_err(|err| {
         anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperUsersFileWriteFailed,
             format!(
