@@ -3,6 +3,7 @@ use anyhow::Result;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows_sys::Win32::Foundation::ERROR_NONE_MAPPED;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
@@ -264,8 +265,27 @@ pub fn ensure_sandbox_authorized_users_group() -> Result<Vec<u8>> {
 }
 
 pub fn resolve_sid(name: &str) -> Result<Vec<u8>> {
+    match lookup_account_sid(name)? {
+        Some(sid) => Ok(sid),
+        None => Err(anyhow::anyhow!(
+            "LookupAccountNameW failed for {name}: {ERROR_NONE_MAPPED}"
+        )),
+    }
+}
+
+/// Resolve a named account, distinguishing "no such account" from a failed
+/// lookup.
+///
+/// `Ok(None)` means Windows reported `ERROR_NONE_MAPPED`, i.e. the name is not
+/// a known account or alias. Every other lookup failure is an `Err` so callers
+/// cannot mistake a broken lookup for an absent principal.
+pub fn resolve_sid_optional(name: &str) -> Result<Option<Vec<u8>>> {
+    lookup_account_sid(name)
+}
+
+fn lookup_account_sid(name: &str) -> Result<Option<Vec<u8>>> {
     if let Some(sid_str) = well_known_sid_str(name) {
-        return sid_bytes_from_string(sid_str);
+        return sid_bytes_from_string(sid_str).map(Some);
     }
     let name_w = to_wide(OsStr::new(name));
     let mut sid_buffer = vec![0u8; 68];
@@ -287,9 +307,12 @@ pub fn resolve_sid(name: &str) -> Result<Vec<u8>> {
         };
         if ok != 0 {
             sid_buffer.truncate(sid_len as usize);
-            return Ok(sid_buffer);
+            return Ok(Some(sid_buffer));
         }
         let err = unsafe { GetLastError() };
+        if err == ERROR_NONE_MAPPED {
+            return Ok(None);
+        }
         if err == ERROR_INSUFFICIENT_BUFFER {
             sid_buffer.resize(sid_len as usize, 0);
             domain.resize(domain_len as usize, 0);
@@ -342,7 +365,27 @@ pub(crate) fn sid_bytes_from_string(sid_str: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::argv_to_command_line;
+    use super::resolve_sid;
+    use super::resolve_sid_optional;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn resolve_sid_optional_distinguishes_absent_names_from_well_known_sids() {
+        assert_eq!(
+            resolve_sid_optional("Users").expect("well-known SID"),
+            Some(resolve_sid("Users").expect("resolve Users")),
+        );
+        assert_eq!(
+            resolve_sid_optional("Codex-Sandbox-No-Such-Principal-4f6c1a")
+                .expect("an unknown name is not a lookup failure"),
+            None,
+            "a name with no mapping must report Ok(None)"
+        );
+        assert!(
+            resolve_sid("Codex-Sandbox-No-Such-Principal-4f6c1a").is_err(),
+            "resolve_sid keeps its error contract"
+        );
+    }
 
     #[test]
     fn argv_to_command_line_quotes_each_argument_independently() {

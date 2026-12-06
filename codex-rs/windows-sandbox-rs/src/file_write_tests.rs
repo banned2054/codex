@@ -68,3 +68,43 @@ fn fresh_output_cannot_be_written_or_replaced_while_held() -> Result<()> {
     assert_eq!(fs::read(path)?, b"log contents");
     Ok(())
 }
+
+#[test]
+fn write_in_pinned_directory_replaces_hard_link_and_blocks_dir_rename() -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("pinned");
+    fs::create_dir(&dir)?;
+    let victim = temp.path().join("victim");
+    let output = dir.join("sandbox_users.json");
+    fs::write(&victim, b"unchanged")?;
+    fs::hard_link(&victim, &output)?;
+
+    let pinned = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&dir)?;
+
+    assert!(
+        fs::rename(&dir, temp.path().join("swapped")).is_err(),
+        "pinned directory handle without FILE_SHARE_DELETE must block rename"
+    );
+
+    super::write_file_atomically_in_directory(
+        pinned.as_handle(),
+        OsStr::new("sandbox_users.json"),
+        b"fresh credentials",
+        &output,
+    )?;
+
+    assert_eq!(fs::read(&victim)?, b"unchanged");
+    assert_eq!(fs::read(&output)?, b"fresh credentials");
+    Ok(())
+}

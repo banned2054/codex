@@ -102,6 +102,8 @@ mod logging;
 #[cfg(target_os = "windows")]
 mod no_reparse_dir;
 #[cfg(target_os = "windows")]
+mod object_acl_lock;
+#[cfg(target_os = "windows")]
 mod package_identity;
 #[cfg(target_os = "windows")]
 mod path_normalization;
@@ -538,6 +540,8 @@ pub use winutil::local_user_flags;
 pub use winutil::quote_windows_arg;
 #[cfg(target_os = "windows")]
 pub use winutil::resolve_sid;
+#[cfg(target_os = "windows")]
+pub use winutil::resolve_sid_optional;
 #[cfg(target_os = "windows")]
 pub use winutil::set_local_user_flags;
 #[cfg(target_os = "windows")]

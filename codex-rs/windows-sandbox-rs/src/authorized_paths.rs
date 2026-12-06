@@ -65,6 +65,22 @@ pub(crate) fn find_protected_overlap(
     None
 }
 
+/// Removes paths that equal or lie beneath `<codex_home>/.sandbox-secrets`.
+///
+/// That subtree is owned by a permanent deny ACE for the approved-read group,
+/// so it must never appear in the approved-read grant bookkeeping or in the
+/// per-principal deny bookkeeping: a later empty-set reconcile would otherwise
+/// try to revoke an ACE this code does not own. Ancestors are kept because they
+/// cover other content too; the permanent deny on the subtree survives them.
+pub(crate) fn without_sandbox_secrets_paths(codex_home: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let secrets_key = normalized_path_key(&sandbox_secrets_dir(codex_home));
+    paths
+        .iter()
+        .filter(|path| !key_covers(&secrets_key, &normalized_path_key(path)))
+        .cloned()
+        .collect()
+}
+
 /// Computes the deny set for the authorized principal: the full deny set minus
 /// every path covered by an approved-read path, compared by normalized final
 /// location so a deny entered through a reparse-point alias is still removed.
@@ -230,7 +246,10 @@ mod tests {
         let err = validate_authorized_read_paths(home.path(), &authorized)
             .expect_err("missing manifest must reject");
         let text = format!("{err:#}");
-        assert!(text.contains("requires the trusted protected-path manifest"), "{text}");
+        assert!(
+            text.contains("requires the trusted protected-path manifest"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -250,8 +269,11 @@ mod tests {
         let home = TempDir::new().expect("tempdir");
         let secrets = home.path().join(".sandbox-secrets");
         std::fs::create_dir_all(&secrets).expect("secrets dir");
-        std::fs::write(secrets.join("protected_paths.json"), r#"["relative\\path"]"#)
-            .expect("write");
+        std::fs::write(
+            secrets.join("protected_paths.json"),
+            r#"["relative\\path"]"#,
+        )
+        .expect("write");
         let err = validate_authorized_read_paths(home.path(), &paths([r"C:\workspace"]))
             .expect_err("non-absolute manifest entry must reject");
         assert!(format!("{err:#}").contains("non-absolute path"));
@@ -270,11 +292,16 @@ mod tests {
         for authorized in [
             vec![protected.join("config")],
             vec![protected.clone()],
-            vec![PathBuf::from(protected.to_string_lossy().to_ascii_lowercase())],
+            vec![PathBuf::from(
+                protected.to_string_lossy().to_ascii_lowercase(),
+            )],
         ] {
             let err = validate_authorized_read_paths(home.path(), &authorized)
                 .expect_err("overlap must reject");
-            assert!(format!("{err:#}").contains("overlaps protected path"), "{err:#}");
+            assert!(
+                format!("{err:#}").contains("overlaps protected path"),
+                "{err:#}"
+            );
         }
         let sibling = home.path().join("unrelated");
         assert!(validate_authorized_read_paths(home.path(), &[sibling]).is_ok());
@@ -303,9 +330,12 @@ mod tests {
         let manifest = serde_json::to_vec(&vec![junction.to_string_lossy().to_string()])
             .expect("serialize manifest");
         std::fs::write(secrets.join("protected_paths.json"), manifest).expect("write");
-        let err = validate_authorized_read_paths(home.path(), &[target.clone()])
+        let err = validate_authorized_read_paths(home.path(), std::slice::from_ref(&target))
             .expect_err("reparse-resolved overlap must reject");
-        assert!(format!("{err:#}").contains("overlaps protected path"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("overlaps protected path"),
+            "{err:#}"
+        );
     }
 
     #[test]

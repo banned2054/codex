@@ -8,10 +8,12 @@ use anyhow::bail;
 use anyhow::ensure;
 use rand::RngCore;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::mem::size_of_val;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::FromRawHandle;
@@ -20,6 +22,8 @@ use std::path::Component;
 use std::path::Path;
 use std::path::Prefix;
 use std::ptr;
+use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::NTSTATUS;
@@ -29,10 +33,15 @@ use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
 use windows_sys::Win32::Foundation::UNICODE_STRING;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows_sys::Win32::Storage::FileSystem::FILE_FULL_DIR_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FileFullDirectoryInfo;
+use windows_sys::Win32::Storage::FileSystem::FileFullDirectoryRestartInfo;
+use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0;
 
@@ -40,6 +49,7 @@ const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_OPEN_IF: u32 = 3;
 const FILE_DIRECTORY_FILE: u32 = 1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
 const STATUS_REPARSE_POINT_ENCOUNTERED: NTSTATUS = 0xC000_050B_u32 as i32;
@@ -134,6 +144,132 @@ pub fn open_directory_no_reparse(
         FILE_DIRECTORY_FILE,
     )
     .with_context(|| format!("open directory {}", path.display()))
+}
+
+/// Opens a directory without following reparse points in any component, with
+/// synchronous I/O flags so handle-based enumeration (`GetFileInformationByHandleEx`)
+/// can run directly on the returned handle.
+pub(crate) fn open_directory_no_reparse_sync(
+    path: &Path,
+    desired_access: u32,
+    share_access: u32,
+    disposition: DirectoryOpenDisposition,
+) -> Result<OwnedHandle> {
+    let mut nt_path = local_directory_nt_path(path)?;
+    open_no_reparse(
+        ptr::null_mut(),
+        &mut nt_path,
+        desired_access | SYNCHRONIZE,
+        share_access,
+        match disposition {
+            DirectoryOpenDisposition::OpenExisting => FILE_OPEN,
+            DirectoryOpenDisposition::OpenOrCreate => FILE_OPEN_IF,
+        },
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+    )
+    .with_context(|| format!("open directory {}", path.display()))
+}
+
+/// Opens a direct child entry relative to a pinned directory handle without
+/// following any reparse point on the child.
+pub(crate) fn open_child_no_reparse(
+    directory: BorrowedHandle<'_>,
+    name: &OsStr,
+    desired_access: u32,
+    share_access: u32,
+) -> Result<OwnedHandle> {
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    ensure!(!wide.is_empty(), "child name must not be empty");
+    ensure!(
+        !wide
+            .iter()
+            .any(|&unit| unit == 0 || unit == b'\\' as u16 || unit == b'/' as u16 || unit == b':' as u16),
+        "child name must be a single path component"
+    );
+    ensure!(
+        name != OsStr::new(".") && name != OsStr::new(".."),
+        "child name must not be a dot directory entry"
+    );
+    wide.push(0);
+    open_no_reparse(
+        directory.as_raw_handle() as HANDLE,
+        &mut wide,
+        desired_access,
+        share_access,
+        FILE_OPEN,
+        /*create_options*/ 0,
+    )
+    .with_context(|| format!("open child entry {}", Path::new(name).display()))
+}
+
+/// Enumerates direct child entries directly from an open directory handle,
+/// returning `(entry_name, file_attributes)` for every entry except `.` and `..`.
+pub(crate) fn enumerate_directory_children_by_handle(
+    directory: BorrowedHandle<'_>,
+) -> Result<Vec<(OsString, u32)>> {
+    let mut entries = Vec::new();
+    // 8-byte aligned buffer for FILE_FULL_DIR_INFO entries.
+    let mut buffer = vec![0_u64; 2048];
+    let buffer_len = u32::try_from(buffer.len() * size_of::<u64>())?;
+    let mut first = true;
+    loop {
+        let class = if first {
+            first = false;
+            FileFullDirectoryRestartInfo
+        } else {
+            FileFullDirectoryInfo
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                directory.as_raw_handle() as HANDLE,
+                class,
+                buffer.as_mut_ptr().cast(),
+                buffer_len,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_FILES {
+                break;
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32))
+                .context("GetFileInformationByHandleEx(FileFullDirectoryInfo)");
+        }
+        let base = buffer.as_ptr().cast::<u8>();
+        let total_bytes = buffer_len as usize;
+        let mut offset = 0_usize;
+        loop {
+            ensure!(
+                offset + size_of::<FILE_FULL_DIR_INFO>() <= total_bytes,
+                "directory enumeration buffer truncated"
+            );
+            let info = unsafe { &*base.add(offset).cast::<FILE_FULL_DIR_INFO>() };
+            let name_bytes = info.FileNameLength as usize;
+            let name_offset = offset + std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            ensure!(
+                name_bytes.is_multiple_of(size_of::<u16>())
+                    && name_offset + name_bytes <= total_bytes,
+                "directory entry name exceeds buffer"
+            );
+            let name_units = unsafe {
+                std::slice::from_raw_parts(
+                    base.add(name_offset).cast::<u16>(),
+                    name_bytes / size_of::<u16>(),
+                )
+            };
+            let name = OsString::from_wide(name_units);
+            if name != OsStr::new(".") && name != OsStr::new("..") {
+                entries.push((name, info.FileAttributes));
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            offset = offset
+                .checked_add(info.NextEntryOffset as usize)
+                .context("directory enumeration offset overflow")?;
+        }
+    }
+    Ok(entries)
 }
 
 fn local_directory_nt_path(path: &Path) -> Result<Vec<u16>> {

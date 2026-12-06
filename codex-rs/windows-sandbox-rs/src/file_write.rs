@@ -3,6 +3,7 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use rand::RngCore;
 use std::ffi::OsStr;
 use std::ffi::c_void;
@@ -10,7 +11,9 @@ use std::fs::File;
 use std::io::Write;
 use std::mem::offset_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsHandle;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -58,12 +61,38 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("output must have a parent directory")?;
-    let name: Vec<u16> = path
-        .file_name()
-        .context("output must have a file name")?
-        .encode_wide()
-        .collect();
-    let (mut file, directory) = create_temporary_file(parent, ".tmp")?;
+    let file_name = path.file_name().context("output must have a file name")?;
+    let directory = open_directory_no_reparse(
+        parent,
+        FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        DirectoryOpenDisposition::OpenExisting,
+    )?;
+    write_file_atomically_in_directory(directory.as_handle(), file_name, contents, path)
+}
+
+/// Replaces `file_name` inside an already-opened, already-verified directory
+/// handle with a fresh file that inherits that directory's ACL. Never resolves
+/// `display_path` by name and never opens any pre-existing destination file.
+pub(crate) fn write_file_atomically_in_directory(
+    directory: BorrowedHandle<'_>,
+    file_name: &OsStr,
+    contents: &[u8],
+    display_path: &Path,
+) -> Result<()> {
+    let name: Vec<u16> = file_name.encode_wide().collect();
+    ensure!(!name.is_empty(), "output file name must not be empty");
+    ensure!(
+        !name
+            .iter()
+            .any(|&unit| unit == 0 || unit == b'\\' as u16 || unit == b'/' as u16 || unit == b':' as u16),
+        "output file name must be a single path component"
+    );
+    ensure!(
+        file_name != OsStr::new(".") && file_name != OsStr::new(".."),
+        "output file name must not be a dot directory entry"
+    );
+    let mut file = create_temporary_file_in_directory(directory, ".tmp")?;
     let result: Result<()> = (|| {
         file.write_all(contents)?;
 
@@ -116,7 +145,7 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
             );
         }
     }
-    result.with_context(|| format!("replace output {}", path.display()))
+    result.with_context(|| format!("replace output {}", display_path.display()))
 }
 
 pub(crate) fn create_temporary_file(parent: &Path, suffix: &str) -> Result<(File, OwnedHandle)> {
@@ -126,6 +155,14 @@ pub(crate) fn create_temporary_file(parent: &Path, suffix: &str) -> Result<(File
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         DirectoryOpenDisposition::OpenExisting,
     )?;
+    let file = create_temporary_file_in_directory(directory.as_handle(), suffix)?;
+    Ok((file, directory))
+}
+
+fn create_temporary_file_in_directory(
+    directory: BorrowedHandle<'_>,
+    suffix: &str,
+) -> Result<File> {
     let mut random = [0_u8; 8];
     rand::rngs::OsRng
         .try_fill_bytes(&mut random)
@@ -141,7 +178,7 @@ pub(crate) fn create_temporary_file(parent: &Path, suffix: &str) -> Result<(File
         FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
     )?;
-    Ok((File::from(file), directory))
+    Ok(File::from(file))
 }
 
 #[cfg(test)]

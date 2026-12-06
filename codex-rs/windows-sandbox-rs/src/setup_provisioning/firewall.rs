@@ -586,6 +586,14 @@ fn log_line(log: &mut dyn Write, msg: &str) -> Result<()> {
     Ok(())
 }
 
+fn scoped_rule_name(base: &str, allow_tcp_loopback: bool) -> String {
+    if allow_tcp_loopback {
+        format!("{base}_tcp_loopback")
+    } else {
+        base.to_owned()
+    }
+}
+
 #[cfg(test)]
 #[path = "firewall_apartment_tests.rs"]
 mod apartment_tests;
@@ -728,13 +736,5 @@ mod tests {
             failure.code,
             SetupErrorCode::HelperFirewallPolicyIneffective
         );
-    }
-}
-
-fn scoped_rule_name(base: &str, allow_tcp_loopback: bool) -> String {
-    if allow_tcp_loopback {
-        format!("{base}_tcp_loopback")
-    } else {
-        base.to_owned()
     }
 }
