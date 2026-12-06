@@ -837,6 +837,813 @@ pub(crate) unsafe fn ensure_deny_mask_ace_on_handle(
     result
 }
 
+/// Result of inspecting one baseline read root's DACL on a single handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BaselineReadRootInspection {
+    pub(crate) is_dir: bool,
+    /// Built-in principals cover the full required scope (`self` on files;
+    /// `self`, propagating `OI`, and propagating `CI` on directories) with no
+    /// preceding deny on those built-in principals or any other potentially
+    /// applicable principal.
+    pub(crate) builtin_covers_required_scope: bool,
+    /// Any built-in principal has a deny intersecting the mask (effective or,
+    /// on directories, inheritable).
+    pub(crate) builtin_has_deny: bool,
+    /// Any built-in principal has an explicit (non-inherited) deny on this
+    /// object intersecting the mask.
+    pub(crate) builtin_has_explicit_deny: bool,
+    /// The authorized group has a deny intersecting the mask (effective or, on
+    /// directories, inheritable).
+    pub(crate) authorized_has_deny: bool,
+    /// Any other non-disjoint DENY ACE (such as a deny on an authorized
+    /// account's own SID, another group it may belong to, or a
+    /// conditional/object DENY) intersects the mask on a relevant scope.
+    pub(crate) other_has_deny: bool,
+    /// Evaluating ACEs in Windows order for `[authorized, builtins...]` while
+    /// conservatively applying every non-disjoint DENY ACE, all bits of the
+    /// mask are effectively allowed across the full required scope.
+    pub(crate) effective_access_satisfied: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ScopeAccessState {
+    allowed: u32,
+    denied: u32,
+}
+
+impl ScopeAccessState {
+    fn record_allow(&mut self, mask: u32) {
+        self.allowed |= mask & !self.denied;
+    }
+
+    fn record_deny(&mut self, mask: u32) {
+        self.denied |= mask & !self.allowed;
+    }
+
+    fn grants_all(self, required_mask: u32) -> bool {
+        (self.allowed & required_mask) == required_mask
+    }
+}
+
+/// Evaluates `path`'s baseline read-root ACL posture from a single handle and a
+/// single `GetSecurityInfo` call.
+///
+/// Any `ACCESS_DENIED` ACE whose trustee is not listed in `disjoint_deny_psids`
+/// (for example the regular sandbox group that authorized accounts never join)
+/// is conservatively treated as potentially applicable to the authorized token,
+/// so denies on an authorized account's own SID or another local/domain group
+/// cannot be skipped or outranked by an explicit fallback ALLOW.
+///
+/// # Safety
+/// `authorized_psid` and every pointer in `builtin_psids` and
+/// `disjoint_deny_psids` must be valid SIDs.
+pub(crate) unsafe fn inspect_baseline_read_root(
+    path: &Path,
+    authorized_psid: *mut c_void,
+    builtin_psids: &[*mut c_void],
+    disjoint_deny_psids: &[*mut c_void],
+    mask: u32,
+) -> Result<BaselineReadRootInspection> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .with_context(|| format!("open baseline read root {}", path.display()))?;
+    let attrs = handle_file_attributes(handle.as_raw_handle() as HANDLE, path)?;
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let (dacl, descriptor) = read_file_dacl(&handle, path)?;
+    let result = inspect_baseline_dacl(
+        dacl,
+        path,
+        is_dir,
+        authorized_psid,
+        builtin_psids,
+        disjoint_deny_psids,
+        mask,
+    );
+    if !descriptor.is_null() {
+        LocalFree(descriptor as HLOCAL);
+    }
+    result
+}
+
+unsafe fn inspect_baseline_dacl(
+    p_dacl: *mut ACL,
+    path: &Path,
+    is_dir: bool,
+    authorized_psid: *mut c_void,
+    builtin_psids: &[*mut c_void],
+    disjoint_deny_psids: &[*mut c_void],
+    mask: u32,
+) -> Result<BaselineReadRootInspection> {
+    if p_dacl.is_null() {
+        // A null DACL grants everyone full access and denies nothing.
+        return Ok(BaselineReadRootInspection {
+            is_dir,
+            builtin_covers_required_scope: true,
+            builtin_has_deny: false,
+            builtin_has_explicit_deny: false,
+            authorized_has_deny: false,
+            other_has_deny: false,
+            effective_access_satisfied: true,
+        });
+    }
+    if IsValidAcl(p_dacl) == 0 {
+        return Err(anyhow!("invalid DACL for {}", path.display()));
+    }
+    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+    if GetAclInformation(
+        p_dacl as *const ACL,
+        &mut info as *mut _ as *mut c_void,
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    ) == 0
+    {
+        return Err(anyhow!(
+            "GetAclInformation failed for {}: {}",
+            path.display(),
+            GetLastError()
+        ));
+    }
+
+    let mapping = file_generic_mapping();
+    let mut required_mask = mask;
+    MapGenericMask(&mut required_mask, &mapping);
+
+    let mut builtin_self = ScopeAccessState::default();
+    let mut builtin_file = ScopeAccessState::default();
+    let mut builtin_dir = ScopeAccessState::default();
+    let mut combined_self = ScopeAccessState::default();
+    let mut combined_file = ScopeAccessState::default();
+    let mut combined_dir = ScopeAccessState::default();
+    let mut builtin_has_deny = false;
+    let mut builtin_has_explicit_deny = false;
+    let mut authorized_has_deny = false;
+    let mut other_has_deny = false;
+
+    for i in 0..info.AceCount {
+        let mut p_ace: *mut c_void = std::ptr::null_mut();
+        if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+            return Err(anyhow!(
+                "GetAce failed for {} ACE index {i}: {}",
+                path.display(),
+                GetLastError()
+            ));
+        }
+        let hdr = &*(p_ace as *const ACE_HEADER);
+        let flags = hdr.AceFlags;
+        let applies_self = (flags & INHERIT_ONLY_ACE) == 0;
+        let has_oi = (flags & OBJECT_INHERIT_ACE_FLAG) != 0;
+        let has_ci = (flags & CONTAINER_INHERIT_ACE_FLAG) != 0;
+        let propagates = (flags & NO_PROPAGATE_INHERIT_ACE_FLAG) == 0;
+        let is_explicit = (flags & INHERITED_ACE) == 0;
+
+        match hdr.AceType {
+            ACCESS_ALLOWED_ACE_TYPE => {
+                let ace = &*(p_ace as *const ACCESS_ALLOWED_ACE);
+                let sid_ptr = std::ptr::addr_of!(ace.SidStart) as *mut c_void;
+                let matches_authorized = EqualSid(sid_ptr, authorized_psid) != 0;
+                let matches_builtin = builtin_psids
+                    .iter()
+                    .any(|psid| EqualSid(sid_ptr, *psid) != 0);
+                if !matches_authorized && !matches_builtin {
+                    continue;
+                }
+                let ace_mask = map_file_mask(ace.Mask);
+                if applies_self {
+                    combined_self.record_allow(ace_mask);
+                    if matches_builtin {
+                        builtin_self.record_allow(ace_mask);
+                    }
+                }
+                if is_dir && propagates {
+                    if has_oi {
+                        combined_file.record_allow(ace_mask);
+                        if matches_builtin {
+                            builtin_file.record_allow(ace_mask);
+                        }
+                    }
+                    if has_ci {
+                        combined_dir.record_allow(ace_mask);
+                        if matches_builtin {
+                            builtin_dir.record_allow(ace_mask);
+                        }
+                    }
+                }
+            }
+            ACCESS_DENIED_ACE_TYPE => {
+                let ace = &*(p_ace as *const ACCESS_DENIED_ACE);
+                let sid_ptr = std::ptr::addr_of!(ace.SidStart) as *mut c_void;
+                let matches_authorized = EqualSid(sid_ptr, authorized_psid) != 0;
+                let matches_builtin = builtin_psids
+                    .iter()
+                    .any(|psid| EqualSid(sid_ptr, *psid) != 0);
+                let matches_disjoint = !matches_authorized
+                    && !matches_builtin
+                    && disjoint_deny_psids
+                        .iter()
+                        .any(|psid| EqualSid(sid_ptr, *psid) != 0);
+                if matches_disjoint {
+                    continue;
+                }
+                let matches_other = !matches_authorized && !matches_builtin;
+                let ace_mask = map_file_mask(ace.Mask);
+                let relevant_scope = applies_self || (is_dir && (has_oi || has_ci));
+                if relevant_scope && (ace_mask & required_mask) != 0 {
+                    if matches_authorized {
+                        authorized_has_deny = true;
+                    }
+                    if matches_builtin {
+                        builtin_has_deny = true;
+                        if is_explicit {
+                            builtin_has_explicit_deny = true;
+                        }
+                    }
+                    if matches_other {
+                        other_has_deny = true;
+                    }
+                }
+                // Even a NO_PROPAGATE deny still denies direct children.
+                // Conservatively apply every non-disjoint deny (including
+                // denies on an authorized account's own SID or another group it
+                // may belong to) in ACE order across both combined and built-in
+                // scopes so neither the fast path nor fallback can bypass it.
+                if applies_self {
+                    combined_self.record_deny(ace_mask);
+                    if matches_builtin || matches_other {
+                        builtin_self.record_deny(ace_mask);
+                    }
+                }
+                if is_dir {
+                    if has_oi {
+                        combined_file.record_deny(ace_mask);
+                        if matches_builtin || matches_other {
+                            builtin_file.record_deny(ace_mask);
+                        }
+                    }
+                    if has_ci {
+                        combined_dir.record_deny(ace_mask);
+                        if matches_builtin || matches_other {
+                            builtin_dir.record_deny(ace_mask);
+                        }
+                    }
+                }
+            }
+            // Conditional or object DENY ACEs cannot be proven inapplicable to
+            // the authorized token or its groups; treat them conservatively as
+            // a blocking deny on relevant scopes so neither the fast path nor
+            // fallback can bypass them.
+            ACCESS_DENIED_OBJECT_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {
+                let relevant_scope = applies_self || (is_dir && (has_oi || has_ci));
+                if relevant_scope {
+                    other_has_deny = true;
+                    if applies_self {
+                        combined_self.record_deny(required_mask);
+                        builtin_self.record_deny(required_mask);
+                    }
+                    if is_dir {
+                        if has_oi {
+                            combined_file.record_deny(required_mask);
+                            builtin_file.record_deny(required_mask);
+                        }
+                        if has_ci {
+                            combined_dir.record_deny(required_mask);
+                            builtin_dir.record_deny(required_mask);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let builtin_covers_required_scope = if is_dir {
+        builtin_self.grants_all(required_mask)
+            && builtin_file.grants_all(required_mask)
+            && builtin_dir.grants_all(required_mask)
+    } else {
+        builtin_self.grants_all(required_mask)
+    };
+    let effective_access_satisfied = if is_dir {
+        combined_self.grants_all(required_mask)
+            && combined_file.grants_all(required_mask)
+            && combined_dir.grants_all(required_mask)
+    } else {
+        combined_self.grants_all(required_mask)
+    };
+
+    Ok(BaselineReadRootInspection {
+        is_dir,
+        builtin_covers_required_scope,
+        builtin_has_deny,
+        builtin_has_explicit_deny,
+        authorized_has_deny,
+        other_has_deny,
+        effective_access_satisfied,
+    })
+}
+
+/// Checks whether `p_dacl` already grants `psid` all bits of `allow_mask` across
+/// the scope requested by `inheritance` (without evaluating denies).
+unsafe fn dacl_sid_has_allow_with_inheritance(
+    p_dacl: *mut ACL,
+    psid: *mut c_void,
+    allow_mask: u32,
+    inheritance: u32,
+) -> Result<bool> {
+    if p_dacl.is_null() {
+        return Ok(true);
+    }
+    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+    if GetAclInformation(
+        p_dacl as *const ACL,
+        &mut info as *mut _ as *mut c_void,
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    ) == 0
+    {
+        return Err(anyhow!("GetAclInformation failed: {}", GetLastError()));
+    }
+    let mapping = file_generic_mapping();
+    let mut required_mask = allow_mask;
+    MapGenericMask(&mut required_mask, &mapping);
+
+    let need_oi = (inheritance & OBJECT_INHERIT_ACE) != 0;
+    let need_ci = (inheritance & CONTAINER_INHERIT_ACE) != 0;
+    let mut self_mask = 0_u32;
+    let mut oi_mask = 0_u32;
+    let mut ci_mask = 0_u32;
+
+    for i in 0..info.AceCount {
+        let mut p_ace: *mut c_void = std::ptr::null_mut();
+        if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+            return Err(anyhow!("GetAce failed for ACE index {i}: {}", GetLastError()));
+        }
+        let hdr = &*(p_ace as *const ACE_HEADER);
+        if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let ace = &*(p_ace as *const ACCESS_ALLOWED_ACE);
+        if EqualSid(std::ptr::addr_of!(ace.SidStart) as *mut c_void, psid) == 0 {
+            continue;
+        }
+        let ace_mask = map_file_mask(ace.Mask);
+        if (hdr.AceFlags & INHERIT_ONLY_ACE) == 0 {
+            self_mask |= ace_mask;
+        }
+        if (hdr.AceFlags & NO_PROPAGATE_INHERIT_ACE_FLAG) == 0 {
+            if (hdr.AceFlags & OBJECT_INHERIT_ACE_FLAG) != 0 {
+                oi_mask |= ace_mask;
+            }
+            if (hdr.AceFlags & CONTAINER_INHERIT_ACE_FLAG) != 0 {
+                ci_mask |= ace_mask;
+            }
+        }
+    }
+
+    Ok((self_mask & required_mask) == required_mask
+        && (!need_oi || (oi_mask & required_mask) == required_mask)
+        && (!need_ci || (ci_mask & required_mask) == required_mask))
+}
+
+/// Adds an allow ACE using `GRANT_ACCESS` so existing ACEs — including policy
+/// DENY ACEs for the same or other trustees — are never replaced or removed.
+///
+/// Unlike `ensure_allow_mask_aces_with_inheritance` (which uses `SET_ACCESS`),
+/// this helper never replaces existing deny entries, and checks the requested
+/// inheritance flags so a root-only allow does not suppress writing an
+/// inheritable `OI | CI` allow on a directory.
+///
+/// # Safety
+/// Caller must pass valid SID pointers and an existing path.
+#[cfg(test)]
+pub(crate) unsafe fn grant_allow_mask_aces_preserving_denies(
+    path: &Path,
+    sids: &[*mut c_void],
+    allow_mask: u32,
+    inheritance: u32,
+) -> Result<bool> {
+    let handle = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .with_context(|| format!("open ACL target for grant update {}", path.display()))?;
+    let _acl_lock = ObjectAclLock::acquire(handle.as_raw_handle() as HANDLE, path)?;
+    let (p_dacl, p_sd) = read_file_dacl(&handle, path)?;
+    let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
+    let result = (|| -> Result<bool> {
+        if p_dacl.is_null() {
+            // Never replace a null DACL with a single-entry allow list.
+            return Ok(false);
+        }
+        let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
+        for sid in sids {
+            if dacl_sid_has_allow_with_inheritance(p_dacl, *sid, allow_mask, inheritance)? {
+                continue;
+            }
+            entries.push(EXPLICIT_ACCESS_W {
+                grfAccessPermissions: allow_mask,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: *sid as *mut u16,
+                },
+            });
+        }
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        acl_api_result(
+            path,
+            "SetEntriesInAclW",
+            SetEntriesInAclW(
+                entries.len() as u32,
+                entries.as_ptr(),
+                p_dacl,
+                &mut p_new_dacl,
+            ),
+        )?;
+        let code = SetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
+            1,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_new_dacl,
+            std::ptr::null_mut(),
+        );
+        acl_api_result(path, "SetSecurityInfo", code)?;
+        Ok(true)
+    })();
+    if !p_new_dacl.is_null() {
+        LocalFree(p_new_dacl as HLOCAL);
+    }
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    result
+}
+
+/// Undoes ONLY the exact explicit `ACCESS_ALLOWED_ACE_TYPE` bit deltas in
+/// `deltas` for `psid` on `handle` while the caller holds `ObjectAclLock`.
+///
+/// Any DENY ACEs, any explicit ALLOWs with other inheritance flags, any
+/// pre-existing bits, and any concurrently added disjoint bits remain untouched,
+/// and concurrently revoked ALLOWs are never resurrected.
+unsafe fn undo_baseline_allow_deltas_on_handle_locked(
+    handle: HANDLE,
+    display_path: &Path,
+    psid: *mut c_void,
+    deltas: &[BaselineAllowDelta],
+) -> Result<()> {
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    let (p_dacl, p_sd) = read_handle_dacl(handle, display_path)?;
+    let result = (|| -> Result<()> {
+        if p_dacl.is_null() {
+            return Ok(());
+        }
+        let mut modified = false;
+        let original_count = (*p_dacl).AceCount;
+        for index in (0..u32::from(original_count)).rev() {
+            let mut p_ace: *mut c_void = std::ptr::null_mut();
+            if GetAce(p_dacl as *const ACL, index, &mut p_ace) == 0 {
+                return Err(anyhow!("GetAce failed for ACE index {index}: {}", GetLastError()));
+            }
+            let hdr = &*(p_ace as *const ACE_HEADER);
+            if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE || (hdr.AceFlags & INHERITED_ACE) != 0 {
+                continue;
+            }
+            let ace = &mut *(p_ace as *mut ACCESS_ALLOWED_ACE);
+            if EqualSid(std::ptr::addr_of!(ace.SidStart) as *mut c_void, psid) == 0 {
+                continue;
+            }
+            let ace_flags = hdr.AceFlags & !INHERITED_ACE;
+            let Some(delta) = deltas.iter().find(|delta| delta.ace_flags == ace_flags) else {
+                continue;
+            };
+            let remaining = ace.Mask & !delta.added_bits;
+            if remaining == 0 {
+                if DeleteAce(p_dacl, index) == 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "delete explicit allow ACE during rollback on {}",
+                            display_path.display()
+                        )
+                    });
+                }
+                modified = true;
+            } else if remaining != ace.Mask {
+                ace.Mask = remaining;
+                modified = true;
+            }
+        }
+        if !modified {
+            return Ok(());
+        }
+        let code = SetSecurityInfo(
+            handle,
+            1,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_dacl,
+            std::ptr::null_mut(),
+        );
+        acl_api_result(display_path, "SetSecurityInfo", code)
+    })();
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    result
+}
+
+/// Captures explicit non-inherited `ACCESS_ALLOWED_ACE_TYPE` entries `(mask,
+/// ace_flags)` for `psid` in `p_dacl`.
+unsafe fn collect_explicit_allows_for_sid(
+    p_dacl: *mut ACL,
+    psid: *mut c_void,
+) -> Result<Vec<(u32, u8)>> {
+    let mut allows = Vec::new();
+    if p_dacl.is_null() {
+        return Ok(allows);
+    }
+    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+    if GetAclInformation(
+        p_dacl as *const ACL,
+        &mut info as *mut _ as *mut c_void,
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    ) == 0
+    {
+        return Err(anyhow!("GetAclInformation failed: {}", GetLastError()));
+    }
+    for i in 0..info.AceCount {
+        let mut p_ace: *mut c_void = std::ptr::null_mut();
+        if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+            return Err(anyhow!("GetAce failed for ACE index {i}: {}", GetLastError()));
+        }
+        let hdr = &*(p_ace as *const ACE_HEADER);
+        if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE || (hdr.AceFlags & INHERITED_ACE) != 0 {
+            continue;
+        }
+        let ace = &*(p_ace as *const ACCESS_ALLOWED_ACE);
+        if EqualSid(std::ptr::addr_of!(ace.SidStart) as *mut c_void, psid) != 0 {
+            allows.push((ace.Mask, hdr.AceFlags & !INHERITED_ACE));
+        }
+    }
+    Ok(allows)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaselineAllowDelta {
+    ace_flags: u8,
+    added_bits: u32,
+}
+
+fn compute_baseline_allow_deltas(
+    before: &[(u32, u8)],
+    after: &[(u32, u8)],
+) -> Vec<BaselineAllowDelta> {
+    let mut seen_flags = Vec::new();
+    for &(_, flags) in after {
+        if !seen_flags.contains(&flags) {
+            seen_flags.push(flags);
+        }
+    }
+    let mut deltas = Vec::new();
+    for flags in seen_flags {
+        let before_mask = before
+            .iter()
+            .filter(|&&(_, f)| f == flags)
+            .fold(0_u32, |acc, &(m, _)| acc | m);
+        let after_mask = after
+            .iter()
+            .filter(|&&(_, f)| f == flags)
+            .fold(0_u32, |acc, &(m, _)| acc | m);
+        let added_bits = after_mask & !before_mask;
+        if added_bits != 0 {
+            deltas.push(BaselineAllowDelta {
+                ace_flags: flags,
+                added_bits,
+            });
+        }
+    }
+    deltas
+}
+
+/// Handle-bound rollback state for a newly written baseline read ALLOW ACE.
+///
+/// Holds the original write handle, the per-object ACL lock across the outer
+/// post-check and rollback boundary, and the exact bit deltas added by this
+/// write so rollback undoes ONLY this write on the exact same kernel object
+/// without touching pre-existing or concurrently modified ALLOWs or DENYs.
+#[derive(Debug)]
+pub(crate) struct BaselineAllowRollback {
+    handle: std::fs::File,
+    display_path: std::path::PathBuf,
+    deltas: Vec<BaselineAllowDelta>,
+    // Field order guarantees `handle` is closed before releasing `_acl_lock`.
+    _acl_lock: ObjectAclLock,
+}
+
+/// Rolls back a newly written baseline read ALLOW using the original write
+/// handle, held per-object ACL lock, and exact bit deltas added by this write.
+///
+/// # Safety
+/// Caller must pass a valid SID pointer matching the rolled-back grant.
+pub(crate) unsafe fn rollback_baseline_read_ace(
+    rollback: &BaselineAllowRollback,
+    psid: *mut c_void,
+) -> Result<()> {
+    undo_baseline_allow_deltas_on_handle_locked(
+        rollback.handle.as_raw_handle() as HANDLE,
+        &rollback.display_path,
+        psid,
+        &rollback.deltas,
+    )
+}
+
+/// Grants the baseline read ACE for `authorized_psid` on `path`, holding the
+/// per-object ACL lock across DACL inspection, write, same-handle post-write
+/// verification, and (when a write occurs) through the returned
+/// `BaselineAllowRollback` guard so outer post-check and rollback execute in the
+/// same serialization window.
+///
+/// # Safety
+/// Caller must pass valid SID pointers and an existing path.
+pub(crate) unsafe fn grant_baseline_read_ace_preserving_denies(
+    path: &Path,
+    authorized_psid: *mut c_void,
+    builtin_psids: &[*mut c_void],
+    disjoint_deny_psids: &[*mut c_void],
+    allow_mask: u32,
+) -> Result<Option<BaselineAllowRollback>> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .with_context(|| format!("open baseline read root for grant update {}", path.display()))?;
+    let raw = handle.as_raw_handle() as HANDLE;
+    let attrs = handle_file_attributes(raw, path)?;
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let inheritance = if is_dir {
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    } else {
+        0
+    };
+    let acl_lock = ObjectAclLock::acquire(raw, path)?;
+    let (p_dacl, p_sd) = read_file_dacl(&handle, path)?;
+    let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
+    let result = (|| -> Result<Option<Vec<BaselineAllowDelta>>> {
+        if p_dacl.is_null() {
+            // Never replace a null DACL with a single-entry allow list.
+            return Ok(None);
+        }
+        // Re-check DENY posture on the actual write handle right before writing
+        // so a deny added after the initial read-only inspection cannot be
+        // outranked by a newly written explicit ALLOW.
+        let pre = inspect_baseline_dacl(
+            p_dacl,
+            path,
+            is_dir,
+            authorized_psid,
+            builtin_psids,
+            disjoint_deny_psids,
+            allow_mask,
+        )?;
+        ensure!(
+            !pre.authorized_has_deny,
+            "baseline read root {} gained a deny for authorized users before grant write; preserving deny",
+            path.display()
+        );
+        if pre.effective_access_satisfied {
+            return Ok(None);
+        }
+        ensure!(
+            !pre.builtin_has_deny && !pre.other_has_deny,
+            "baseline read root {} has a blocking deny on write handle; preserving deny without writing",
+            path.display()
+        );
+        if dacl_sid_has_allow_with_inheritance(p_dacl, authorized_psid, allow_mask, inheritance)? {
+            return Ok(None);
+        }
+        let before_allows = collect_explicit_allows_for_sid(p_dacl, authorized_psid)?;
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: allow_mask,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: authorized_psid as *mut u16,
+            },
+        };
+        acl_api_result(
+            path,
+            "SetEntriesInAclW",
+            SetEntriesInAclW(1, &entry, p_dacl, &mut p_new_dacl),
+        )?;
+        let constructed = inspect_baseline_dacl(
+            p_new_dacl,
+            path,
+            is_dir,
+            authorized_psid,
+            builtin_psids,
+            disjoint_deny_psids,
+            allow_mask,
+        )?;
+        ensure!(
+            !constructed.authorized_has_deny
+                && !constructed.builtin_has_deny
+                && !constructed.other_has_deny
+                && constructed.effective_access_satisfied,
+            "constructed baseline DACL for {} would not safely satisfy read access",
+            path.display()
+        );
+        let after_allows = collect_explicit_allows_for_sid(p_new_dacl, authorized_psid)?;
+        let deltas = compute_baseline_allow_deltas(&before_allows, &after_allows);
+        let code = SetSecurityInfo(
+            raw,
+            1,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_new_dacl,
+            std::ptr::null_mut(),
+        );
+        acl_api_result(path, "SetSecurityInfo", code)?;
+
+        // Re-verify immediately on the same handle; if the resulting DACL is
+        // unsatisfied, roll back ONLY our explicit ALLOW deltas while keeping
+        // any DENY ACEs and pre-existing explicit ALLOWs intact.
+        let post_result = (|| -> Result<()> {
+            let (post_dacl, post_sd) = read_handle_dacl(raw, path)?;
+            let post = inspect_baseline_dacl(
+                post_dacl,
+                path,
+                is_dir,
+                authorized_psid,
+                builtin_psids,
+                disjoint_deny_psids,
+                allow_mask,
+            );
+            if !post_sd.is_null() {
+                LocalFree(post_sd as HLOCAL);
+            }
+            let post = post?;
+            ensure!(
+                !post.authorized_has_deny
+                    && !post.builtin_has_deny
+                    && !post.other_has_deny
+                    && post.effective_access_satisfied,
+                "post-write baseline DACL verification failed on {}",
+                path.display()
+            );
+            Ok(())
+        })();
+        if let Err(verify_err) = post_result {
+            if let Err(rollback_err) =
+                undo_baseline_allow_deltas_on_handle_locked(raw, path, authorized_psid, &deltas)
+            {
+                return Err(anyhow!(
+                    "{verify_err:#}; rollback of newly written baseline allow also failed: {rollback_err:#}"
+                ));
+            }
+            return Err(verify_err);
+        }
+        Ok(Some(deltas))
+    })();
+    if !p_new_dacl.is_null() {
+        LocalFree(p_new_dacl as HLOCAL);
+    }
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    match result {
+        Ok(Some(deltas)) => Ok(Some(BaselineAllowRollback {
+            handle,
+            display_path: path.to_path_buf(),
+            deltas,
+            _acl_lock: acl_lock,
+        })),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Ensures an explicit effective deny ACE with `mask` for `psid` on `path`,
 /// binding metadata inspection, verification, and DACL update to one handle
 /// opened without following a reparse point on the final component.
